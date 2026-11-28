@@ -1,0 +1,91 @@
+/** CNB source kind definition and Cordis plugin entry: mentions of the agent in this repository's Issue comments. */
+import type { Context } from '@deepseek-ai/cordis'
+import { z } from 'zod'
+import { cnbLink, sendCnb } from './cnb-channel.ts'
+import { watchCnb } from './cnb-read.ts'
+import { SOURCE } from './cnb-trigger.ts'
+import { sourceContext } from './host.ts'
+import type { Localized, SourceKind } from './kind.ts'
+
+export { SOURCE, cnbPage, cnbThread, cnbThreadId, mentions } from './cnb-trigger.ts'
+const Username = /^[A-Za-z0-9._-]+$/
+const CnbConfigSchema = z.object({
+  /** 'group/sub/repo' as the CNB web address shows it after the host. */
+  repository: z.string().trim().regex(/^(([A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]*)$/, 'group/repo').default(''),
+  /** Reads and writes CNB as the agent's account: taked as '<cli> <method> <path> [json body]' and answers JSON. */
+  cli: z.string().trim().default(''),
+  /** The agent's CNB username; a comment addresses the agent by naming it after '@'. */
+  agentUsername: z.string().trim().regex(/^([A-Za-z0-9._-]*)$/, 'username').default(''),
+  pollSeconds: z.number().int().min(30).max(3600).default(60),
+  pageSize: z.number().int().min(1).max(100).default(100),
+}).strict()
+export type CnbConfig = z.infer<typeof CnbConfigSchema>
+export const cnbKind: SourceKind<CnbConfig> = {
+  kind: SOURCE,
+  title: { zh: 'CNB', en: 'CNB' },
+  description: { zh: '接收这个仓库里 Issue 评论中 @ 智能体的消息，并在原 Issue 里回话。', en: "Receives comments that mention the agent in this repository's Issues, and replies in the same Issue." },
+  schema: CnbConfigSchema,
+  fields: [
+    { key: 'repository', type: 'text', pattern: '([A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+', label: { zh: '监听的仓库', en: 'Repository' },
+      hint: { zh: '写成 CNB 网页地址里主机之后的那一段，例如 group/sub/repo。只接收这个仓库的 Issue 评论。', en: 'The part of the CNB web address after the host, such as group/sub/repo. Only this repository\'s Issue comments are received.' } },
+    { key: 'cli', type: 'text', label: { zh: '智能体的 CNB CLI', en: 'Agent CNB CLI' },
+      hint: { zh: '命令名或绝对路径。它按 <命令> <METHOD> <路径> [JSON 正文] 调用并打印 JSON，内部用只能访问这个仓库的令牌。保存后重启 dsh-superagent。', en: 'A command name or absolute path, called as <command> <METHOD> <path> [JSON body] and printing JSON; it uses a token limited to this repository. Saving restarts dsh-superagent.' } },
+    { key: 'agentUsername', type: 'text', pattern: '[A-Za-z0-9._-]+', label: { zh: '智能体的用户名', en: 'Agent username' },
+      hint: { zh: '这个账号在 CNB 上的用户名。评论里写成 @用户名(显示名) 即视为 @ 了智能体。', en: 'The agent account\'s CNB username. A comment naming it as @username(display name) addresses the agent.' } },
+    { key: 'pollSeconds', type: 'number', min: 30, max: 3600, advanced: true, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' },
+      hint: { zh: 'CNB 没有 webhook，所以按这个间隔轮询 Issue 的活动流。', en: 'CNB has no webhook, so Issue activity is polled at this interval.' } },
+    { key: 'pageSize', type: 'number', min: 1, max: 100, advanced: true, label: { zh: '每页数量', en: 'Items per page' },
+      hint: { zh: '每轮读取的 Issue 或活动条数。', en: 'Issues or activities read per page.' } },
+  ],
+  health: ['cnb'],
+  // One repository, so every Trigger the kind produces belongs to its single receiving scope.
+  scope: () => ({ listened: true, observed: false, row: 'issue-comment' }),
+  // Replies go to the Issue the request came from; the address carries the CLI that must run as the agent's account.
+  channel: { send: sendCnb, link: cnbLink },
+  policy: {
+    unnamed: { person: { zh: 'CNB 用户', en: 'CNB user' }, bot: { zh: 'CNB 机器人', en: 'CNB bot' } },
+    schema: z.object({
+      allowed: z.array(z.object({ id: z.string().regex(Username), name: z.string().trim().max(100).optional() }).strict())
+        .refine(list => new Set(list.map(entry => entry.id)).size === list.length, 'Duplicate usernames').default([]),
+      bots: z.array(z.object({ id: z.string().regex(Username), name: z.string().trim().max(100).optional() }).strict())
+        .refine(list => new Set(list.map(entry => entry.id)).size === list.length, 'Duplicate bot usernames').optional(),
+    }).strict(),
+    fields: [
+      { key: 'allowed', type: 'rows', label: { zh: '能发起工作的 CNB 用户', en: 'CNB users who may originate work' },
+        columns: [{ key: 'id', type: 'text', label: { zh: '用户名', en: 'Username' }, pattern: '[A-Za-z0-9._-]+' },
+          { key: 'name', type: 'text', label: { zh: '名字', en: 'Name' }, optional: true }] },
+      { key: 'bots', type: 'rows', label: { zh: '消息可以成为候选的机器人', en: 'Bots whose messages may become candidates' },
+        hint: { zh: '名单里的机器人（author.is_npc 为真）发的评论成为推断的候选；它们不能发起明确的请求，也不能停止工单。', en: 'Comments of a bot on this list (author.is_npc) become inferred candidates; they never make an explicit request or stop a ticket.' },
+        columns: [{ key: 'id', type: 'text', label: { zh: '用户名', en: 'Username' }, pattern: '[A-Za-z0-9._-]+' },
+          { key: 'name', type: 'text', label: { zh: '名字', en: 'Name' }, optional: true }] },
+    ],
+    explicit: { zh: '名单内的用户在 Issue 评论里 @ 智能体，是明确的请求，不需要配置。', en: "A user on the list who mentions the agent in an Issue comment makes an explicit request; that needs no setting." },
+    rows: () => [{ id: 'issue-comment', label: { zh: 'Issue 评论', en: 'Issue comments' }, note: { zh: '仅 @ 智能体', en: 'Mentions only' },
+      cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } }],
+  },
+  environment: {
+    variables: [
+      { key: 'DSH_SUPERAGENT_CNB_REPO', description: { zh: 'CNB 仓库，形如 group/sub/repo', en: 'The CNB repository, as group/sub/repo' } },
+      { key: 'DSH_SUPERAGENT_CNB_NUMBER', description: { zh: '接下工单的 Issue 编号；工单不是从 CNB 来的时为空', en: 'The Issue number that started the ticket; empty when the ticket did not start on CNB' } },
+    ],
+    values: ({ config, trigger }) => ({
+      DSH_SUPERAGENT_CNB_REPO: config.repository,
+      DSH_SUPERAGENT_CNB_NUMBER: trigger?.source === SOURCE ? String(trigger.meta.number ?? '') : '',
+    }),
+  },
+  facts: (): Record<string, Localized | string> => ({}),
+}
+
+export const name = 'dsh-superagent-cnb'
+export const inject = ['orchestrator']
+export function apply(ctx: Context): void {
+  ctx.effect(() => ctx.orchestrator.sources.register(cnbKind), 'cnb: source kind')
+  ctx.effect(() => {
+    const source = sourceContext(ctx.orchestrator, cnbKind)
+    const controller = new AbortController()
+    // Unhandled rejections terminate the DSH process, so the polling loop reports failures as source health instead.
+    const running = watchCnb(source, controller.signal)
+      .catch((error: unknown) => { source.report('cnb', { state: 'error', detail: String(error) }) })
+    return async () => { controller.abort(); await running }
+  })
+}

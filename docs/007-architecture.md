@@ -372,6 +372,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
+| `src/sources/cnb.ts` | The CNB kind and plugin entry, exported as `./cnb-watch`: one repository's Issue comments, its own policy part and execution variables |
+| `src/sources/cnb-read.ts` | The CNB polling loop, the per-Issue activity cursor, and `cnbRequest`, the `<cli> <METHOD> <path> [json body]` call |
+| `src/sources/cnb-trigger.ts` | CNB comments as Triggers, the `@username(显示名)` mention rule, Thread ids and web links |
+| `src/sources/cnb-channel.ts` | The CNB Channel: Issue comments, `sent` or `gone`, and the marker that keeps a retry from posting twice |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
@@ -411,6 +415,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
+| `tests/cnb.spec.ts` | The CNB mention rule, comment Triggers (including the agent's own marked replies), Thread and Channel identities, and the kind's configuration |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |

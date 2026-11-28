@@ -1,0 +1,84 @@
+/** CNB polling: Issue comments as Triggers, with a per-Issue activity cursor and health reporting. */
+import { z } from 'zod'
+import { threadKey } from '../core/index.ts'
+import { KV } from '../kv.ts'
+import type { CnbConfig } from './cnb.ts'
+import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, type CnbActivity, type CnbAgent } from './cnb-trigger.ts'
+import type { SourceContext } from './host.ts'
+import { pause } from './poll.ts'
+
+/** Runs one CLI call of the form "cli METHOD path [json body]" and parses its JSON answer. */
+export async function cnbRequest(host: Pick<SourceContext, 'commands'>, cli: string, method: string, path: string, body?: unknown): Promise<unknown> {
+  const serialized = body === undefined ? undefined : JSON.stringify(body)
+  const args = serialized === undefined ? [method, path] : [method, path, serialized]
+  return JSON.parse(await host.commands.run(cli, args)) as unknown
+}
+const IssueSchema = z.looseObject({ number: z.string(), title: z.string().nullish(), last_acted_at: z.string().nullish(), created_at: z.string().nullish() })
+type CnbIssueRow = z.infer<typeof IssueSchema>
+/** Reads the open Issues that moved since the last round, most recently active first. */
+async function readIssues(ctx: SourceContext, config: CnbConfig, since: string): Promise<CnbIssueRow[]> {
+  const path = '/' + config.repository + '/-/issues?state=open&order_by=-last_acted_at&page_size=' + String(config.pageSize)
+  const rows = z.array(IssueSchema).parse(await cnbRequest(ctx, config.cli, 'GET', path))
+  return rows.filter(issue => (issue.last_acted_at ?? issue.created_at ?? '') > since)
+}
+/** Reads what happened on one Issue after its cursor, and establishes that cursor on first sight without replaying history. */
+async function readActivities(ctx: SourceContext, config: CnbConfig, issue: CnbIssueRow): Promise<CnbActivity[]> {
+  const cursorKey = KV.cnb.cursor(issue.number)
+  const base = '/' + config.repository + '/-/issues/' + issue.number + '/activities'
+  const known = ctx.state.get(cursorKey)
+  if (known === undefined) {
+    // First sight: take the newest activity id as the baseline, so a fresh install never answers old comments.
+    const newest = z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '?page_size=1'))
+    const id = newest.at(-1)?.id
+    if (id) ctx.state.set(cursorKey, id)
+    return []
+  }
+  return z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '/latest/' + known))
+}
+/** One poll round: deliver each new comment of each moved Issue, then advance the cursors. */
+export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<{ issues: number; triggers: number }> {
+  const since = ctx.state.get(KV.cnb.since) ?? new Date(0).toISOString()
+  const started = new Date().toISOString()
+  const agent: CnbAgent = { repository: config.repository, cli: config.cli, agentUsername: config.agentUsername }
+  const issues = await readIssues(ctx, config, since)
+  let triggers = 0
+  for (const issue of issues) {
+    if (signal.aborted) return { issues: issues.length, triggers }
+    ctx.threads.describe(threadKey(cnbThread(issue.number)), { label: '#' + issue.number + ' ' + (issue.title ?? ''),
+      url: cnbPage(config.repository, issue.number) })
+    const activities = await readActivities(ctx, config, issue)
+    let highest = ''
+    for (const activity of activities) {
+      if (activity.id > highest) highest = activity.id
+      const trigger = activityTrigger(activity, { number: issue.number, title: issue.title ?? '' }, agent)
+      if (!trigger) continue
+      await ctx.receive(trigger)
+      triggers += 1
+    }
+    if (highest) ctx.state.set(KV.cnb.cursor(issue.number), highest)
+  }
+  ctx.state.set(KV.cnb.since, started)
+  return { issues: issues.length, triggers }
+}
+/** Polls the Source until aborted; reports readiness, waiting for settings, or consecutive failures as source health. */
+export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise<void> {
+  let failures = 0
+  while (!signal.aborted) {
+    const config = ctx.config<CnbConfig>(SOURCE)
+    const at = new Date().toISOString()
+    if (!config || !ctx.configured() || !config.repository || !config.cli || !config.agentUsername) {
+      ctx.report('cnb', { state: 'paused', detail: 'Waiting for the CNB source settings', at })
+    } else {
+      try {
+        const round = await pollRound(ctx, config, signal)
+        failures = 0
+        ctx.report('cnb', { state: 'ready',
+          detail: 'reads ' + config.repository + ' every ' + config.pollSeconds + 's; ' + round.issues + ' issue(s), ' + round.triggers + ' trigger(s)', at })
+      } catch (error) {
+        failures += 1
+        ctx.report('cnb', { state: failures >= 2 ? 'error' : 'starting', detail: failures + ' failed polls; last: ' + String(error), at })
+      }
+    }
+    await pause((config ? config.pollSeconds : 60) * 1000, signal)
+  }
+}
