@@ -65,6 +65,7 @@ describe('CNB source kind', () => {
   it('exposes the configuration the panel edits and the single receiving row', () => {
     const config = cnbKind.schema.parse({})
     expect(config.pollSeconds).toBe(60)
+    expect(config.tokenFile).toBe('')
     expect(config.pageSize).toBe(100)
     expect(cnbKind.kind).toBe('cnb')
     expect(cnbKind.health).toEqual(['cnb'])
@@ -77,7 +78,7 @@ describe('CNB source kind', () => {
 })
 
 describe('CNB thread context', () => {
-  const config = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu', pollSeconds: 60, pageSize: 100 }
+  const config = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu', tokenFile: '', pollSeconds: 60, pageSize: 100 }
   const trigger = {
     id: 'trigger-1', source: 'cnb', threads: [cnbThread('1')], actor: { source: 'cnb', id: 'hongqing.liu' }, human: true,
     at: '2026-11-28T06:17:29.000Z', text: '改一下标题', meta: { number: '1', commentId: '42' },

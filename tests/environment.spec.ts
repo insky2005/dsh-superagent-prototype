@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
+import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, tokenCredentialHelper, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
@@ -182,5 +182,23 @@ describe('the repository the host\'s environment names', () => {
       for (const name of GIT_LOCATION) expect(env, name).not.toHaveProperty(name)
       expect(env.GIT_CEILING_DIRECTORIES).toBe(dir)
     } finally { vi.unstubAllEnvs() }
+  })
+})
+
+describe('source credentials', () => {
+  it('answers a CNB push with the token file, and makes git ask the helper instead of the keychain', async () => {
+    const home = join(dir, 'home'); mkdirSync(home)
+    writeFileSync(join(home, '.gitconfig'), '[credential]\n\thelper = osxkeychain\n')
+    const token = join(dir, 'cnb.token')
+    writeFileSync(token, 'pt-test-token\n', { mode: 0o600 })
+    await writeEnvironment(testDeployment({ stateDir: dir }), [], [{ host: 'cnb.cool', helper: tokenCredentialHelper(token) }])
+    const env = workerEnv({ PATH: process.env.PATH, HOME: home, ...agentVariables(dir) })
+    const git = async (...args: string[]): Promise<string> => (await exec('git', args, { cwd: dir, env })).stdout.trim()
+    await git('init', '-q', 'repo')
+    await exec('git', ['-C', 'repo', 'remote', 'add', 'origin', 'https://cnb.cool/acme/widgets.git'], { cwd: dir, env })
+    expect(await git('config', '--get-all', 'credential.https://cnb.cool.helper')).toBe(tokenCredentialHelper(token))
+    // The helper reads the file the way git invokes it, so the operator's keychain is never consulted for cnb.cool.
+    const answer = await exec('sh', ['-c', tokenCredentialHelper(token).slice(1)], { env, timeout: 10_000 })
+    expect(answer.stdout).toBe('username=oauth2\npassword=pt-test-token\n')
   })
 })

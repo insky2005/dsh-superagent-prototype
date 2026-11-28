@@ -16,6 +16,8 @@ const CnbConfigSchema = z.object({
   cli: z.string().trim().default(''),
   /** The agent's CNB username; a comment addresses the agent by naming it after '@'. */
   agentUsername: z.string().trim().regex(/^([A-Za-z0-9._-]*)$/, 'username').default(''),
+  /** PAT file the worker git credential helper reads to push; empty leaves pushes to the operator's own git setup. */
+  tokenFile: z.string().trim().default(''),
   pollSeconds: z.number().int().min(30).max(3600).default(60),
   pageSize: z.number().int().min(1).max(100).default(100),
 }).strict()
