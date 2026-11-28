@@ -5,6 +5,7 @@ import { KV } from '../kv.ts'
 import type { CnbConfig } from './cnb.ts'
 import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, type CnbActivity, type CnbAgent } from './cnb-trigger.ts'
 import type { SourceContext } from './host.ts'
+import type { ContextMessage, ThreadContext } from './kind.ts'
 import { pause } from './poll.ts'
 
 /** Runs one CLI call of the form "cli METHOD path [json body]" and parses its JSON answer. */
@@ -81,4 +82,36 @@ export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise
     }
     await pause((config ? config.pollSeconds : 60) * 1000, signal)
   }
+}
+
+const CommentSchema = z.looseObject({
+  id: z.string(), body: z.string().nullish(), created_at: z.string().nullish(),
+  author: z.looseObject({ username: z.string(), nickname: z.string().nullish(), is_npc: z.boolean().nullish() }).nullish(),
+})
+const IssueDetailSchema = z.looseObject({ number: z.string(), title: z.string().nullish(), body: z.string().nullish(),
+  author: z.looseObject({ username: z.string() }).nullish() })
+/** Normalizes one page of Issue comments; the Issue itself is the topic root. */
+const messagesOf = (comments: readonly z.infer<typeof CommentSchema>[], repository: string, number: string): ContextMessage[] =>
+  comments.map(comment => ({ id: comment.id, from: comment.author?.username ?? '', at: comment.created_at ?? '',
+    text: comment.body ?? '', ...(comment.author?.is_npc ? { bot: true as const } : {}), url: cnbPage(repository, number) }))
+/** Bounded reader of an Issue: its root is the Issue title and body, its messages are the comments. */
+export const cnbThreadContext: ThreadContext<CnbConfig> = {
+  messageId: trigger => String(trigger.meta.commentId ?? trigger.id),
+  read: async (commands, trigger, part, cursor, config) => {
+    const number = String(trigger.meta.number ?? '')
+    const host = { commands }
+    const path = '/' + config.repository + '/-/issues/' + number
+    if (part === 'root') {
+      const issue = IssueDetailSchema.parse(await cnbRequest(host, config.cli, 'GET', path))
+      const message: ContextMessage = { id: 'issue:' + number, from: issue.author?.username ?? '', at: trigger.at,
+        text: (issue.title ?? '') + '\n\n' + (issue.body ?? ''), url: cnbPage(config.repository, number) }
+      return { messages: [message], body: { status: 'issue', title: issue.title ?? '', messages: [message] }, status: 'issue' }
+    }
+    const page = Number(cursor ?? '1') || 1
+    const comments = z.array(CommentSchema).parse(await cnbRequest(host, config.cli, 'GET',
+      path + '/comments?page_size=100&page=' + String(page)))
+    const messages = messagesOf(comments, config.repository, number)
+    return { messages, ...(comments.length === 100 ? { next: String(page + 1) } : {}),
+      body: { status: 'issue_comments', page, messages } }
+  },
 }

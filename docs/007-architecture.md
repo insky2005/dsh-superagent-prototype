@@ -373,7 +373,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/cnb.ts` | The CNB kind and plugin entry, exported as `./cnb-watch`: one repository's Issue comments, its own policy part and execution variables |
-| `src/sources/cnb-read.ts` | The CNB polling loop, the per-Issue activity cursor, and `cnbRequest`, the `<cli> <METHOD> <path> [json body]` call |
+| `src/sources/cnb-read.ts` | The CNB polling loop, the per-Issue activity cursor, the thread context an assessment reads (Issue body and comments), and `cnbRequest`, the `<cli> <METHOD> <path> [json body]` call |
 | `src/sources/cnb-trigger.ts` | CNB comments as Triggers, the `@username(显示名)` mention rule, Thread ids and web links |
 | `src/sources/cnb-channel.ts` | The CNB Channel: Issue comments, `sent` or `gone`, and the marker that keeps a retry from posting twice |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |

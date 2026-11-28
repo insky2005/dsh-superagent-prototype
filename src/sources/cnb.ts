@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { cnbLink, sendCnb } from './cnb-channel.ts'
-import { watchCnb } from './cnb-read.ts'
+import { cnbThreadContext, watchCnb } from './cnb-read.ts'
 import { SOURCE } from './cnb-trigger.ts'
 import { sourceContext } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
@@ -42,6 +42,8 @@ export const cnbKind: SourceKind<CnbConfig> = {
   scope: () => ({ listened: true, observed: false, row: 'issue-comment' }),
   // Replies go to the Issue the request came from; the address carries the CLI that must run as the agent's account.
   channel: { send: sendCnb, link: cnbLink },
+  // Assessments read the Issue body and its comments, so "改上面那个" has something to point at.
+  threadContext: cnbThreadContext,
   policy: {
     unnamed: { person: { zh: 'CNB 用户', en: 'CNB user' }, bot: { zh: 'CNB 机器人', en: 'CNB bot' } },
     schema: z.object({

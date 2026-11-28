@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, mentions } from '../src/sources/cnb-trigger.ts'
 import { cnbKind } from '../src/sources/cnb.ts'
+import { cnbThreadContext } from '../src/sources/cnb-read.ts'
 
 const agent = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu' }
 const issue = { number: '1', title: 'Welcome' }
@@ -71,5 +72,45 @@ describe('CNB source kind', () => {
   it('names the Thread and the Channel the way records already store them', () => {
     expect(cnbThreadId('7')).toBe('issue:7')
     expect(cnbChannel('group/sub/repo', '7', 'cli').thread).toBe('cnb:issue:7')
+  })
+})
+
+describe('CNB thread context', () => {
+  const config = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu', pollSeconds: 60, pageSize: 100 }
+  const trigger = {
+    id: 'trigger-1', source: 'cnb', threads: [cnbThread('1')], actor: { source: 'cnb', id: 'hongqing.liu' }, human: true,
+    at: '2026-11-28T06:17:29.000Z', text: '改一下标题', meta: { number: '1', commentId: '42' },
+  } as never
+  const commands = (answer: unknown) => ({ run: async () => JSON.stringify(answer) }) as never
+
+  it('reads the Issue itself as the topic root', async () => {
+    const part = await cnbThreadContext.read(commands({ number: '1', title: '[test] 联调', body: '这是正文', author: { username: 'hongqing.liu' } }),
+      trigger, 'root', undefined, config)
+    expect(part.status).toBe('issue')
+    expect(part.messages).toHaveLength(1)
+    expect(part.messages[0]!.text).toContain('[test] 联调')
+    expect(part.messages[0]!.text).toContain('这是正文')
+    expect(part.messages[0]!.from).toBe('hongqing.liu')
+  })
+
+  it('maps comments to messages and marks bots', async () => {
+    const part = await cnbThreadContext.read(commands([
+      { id: '1', body: '第一条', created_at: '2026-11-28T05:04:06Z', author: { username: 'hongqing.liu', is_npc: false } },
+      { id: '2', body: '机器人说的', created_at: '2026-11-28T05:05:06Z', author: { username: 'cnb-bot', is_npc: true } },
+    ]), trigger, 'thread', undefined, config)
+    expect(part.messages).toHaveLength(2)
+    expect(part.messages[0]).toMatchObject({ id: '1', from: 'hongqing.liu', text: '第一条' })
+    expect(part.messages[1]!.bot).toBe(true)
+    expect(part.next).toBeUndefined()
+  })
+
+  it('offers the next cursor only when a page is full', async () => {
+    const full = Array.from({ length: 100 }, (_, index) => ({ id: String(index), body: 'x', author: { username: 'a' } }))
+    expect((await cnbThreadContext.read(commands(full), trigger, 'thread', undefined, config)).next).toBe('2')
+    expect((await cnbThreadContext.read(commands([]), trigger, 'thread', '3', config)).next).toBeUndefined()
+  })
+
+  it('points the assessment at the comment that triggered it', () => {
+    expect(cnbThreadContext.messageId(trigger)).toBe('42')
   })
 })
