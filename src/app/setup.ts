@@ -67,6 +67,16 @@ export class Setup {
       : resolveDeployment(machine, settings.sources.github?.config, this.probe())
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
   }
+  /**
+   * Rewrites the worker environment after a source save, so a source that needs a git host (CNB pushes) takes effect
+   * without waiting for the next restart.
+   */
+  async rewriteEnvironment(settings: Settings): Promise<void> {
+    const cnb = settings.sources.cnb
+    const tokenFile = typeof cnb?.config.tokenFile === 'string' ? cnb.config.tokenFile : ''
+    this.credentials = cnb?.enabled && tokenFile ? [{ host: 'cnb.cool', helper: tokenCredentialHelper(tokenFile) }] : []
+    if (this.resolved) await writeEnvironment(this.resolved, settings.executor.blockedCommands, this.credentials)
+  }
   async blockCommands(blocked: readonly string[]): Promise<void> {
     if (this.resolved) await writeEnvironment(this.resolved, blocked, this.credentials)
   }
