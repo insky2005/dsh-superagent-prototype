@@ -39,7 +39,8 @@ export const cnbKind: SourceKind<CnbConfig> = {
   ],
   health: ['cnb'],
   // One repository, so every Trigger the kind produces belongs to its single receiving scope.
-  scope: () => ({ listened: true, observed: false, row: 'issue-comment' }),
+  scope: input => ({ listened: true, observed: false,
+    row: input.meta.kind === 'pull-comment' ? 'pull-comment' : 'issue-comment' }),
   // Replies go to the Issue the request came from; the address carries the CLI that must run as the agent's account.
   channel: { send: sendCnb, link: cnbLink },
   // Assessments read the Issue body and its comments, so "改上面那个" has something to point at.

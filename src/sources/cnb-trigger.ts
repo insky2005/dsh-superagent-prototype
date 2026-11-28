@@ -12,8 +12,9 @@ export const cnbPage = (repository: string, number: string): string => 'https://
 export const cnbThreadId = (number: string): string => 'issue:' + number
 export const cnbThread = (number: string): ThreadRef => ({ source: SOURCE, id: cnbThreadId(number) })
 /** Addresses carry the CLI because a reply must run as the agent's account, and deployment holds no CNB account. */
-export const cnbChannel = (repository: string, number: string, cli: string): ChannelRef =>
-  ({ source: SOURCE, thread: SOURCE + ':' + cnbThreadId(number), address: { repository, number, cli } })
+export const cnbChannel = (repository: string, number: string, cli: string, kind: 'issue' | 'pull' = 'issue'): ChannelRef =>
+  ({ source: SOURCE, thread: SOURCE + ':' + (kind === 'pull' ? 'pull:' : 'issue:') + number,
+    address: { repository, number, cli, kind } })
 /** True when text names the agent; the username comparison is exact and case-insensitive, so @a.b never matches @a.bc. */
 export function mentions(text: string, agent: string): boolean {
   const wanted = agent.toLowerCase()

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, mentions } from '../src/sources/cnb-trigger.ts'
 import { cnbKind } from '../src/sources/cnb.ts'
 import { cnbThreadContext } from '../src/sources/cnb-read.ts'
+import { agentPull, cnbPullPage, cnbPullThread, cnbPullThreadId, pullCommentTrigger } from '../src/sources/cnb-pull.ts'
 
 const agent = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu' }
 const issue = { number: '1', title: 'Welcome' }
@@ -33,7 +34,7 @@ describe('CNB triggers', () => {
     expect(trigger.human).toBe(true)
     expect(trigger.actor.id).toBe('hongqing.liu')
     expect(trigger.text).toContain('改 README')
-    expect(trigger.channel?.address).toEqual({ repository: 'group/sub/repo', number: '1', cli: 'cnb-agent' })
+    expect(trigger.channel?.address).toEqual({ repository: 'group/sub/repo', number: '1', cli: 'cnb-agent', kind: 'issue' })
     expect(trigger.url).toBe(cnbPage('group/sub/repo', '1'))
     expect(trigger.meta.number).toBe('1')
   })
@@ -112,5 +113,47 @@ describe('CNB thread context', () => {
 
   it('points the assessment at the comment that triggered it', () => {
     expect(cnbThreadContext.messageId(trigger)).toBe('42')
+  })
+})
+
+describe('CNB pull requests', () => {
+  const agent = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu' }
+  const pull = { number: '2', title: '把标题改成 CNB', head: { ref: 'agent/readme-title-cnb' },
+    author: { username: 'hongqing.liu' }, state: 'open' }
+  const comment = (id: string, body: string, extra: Record<string, unknown> = {}) => ({ id, body,
+    created_at: '2026-11-28T08:20:00Z', author: { username: 'hongqing.liu', is_npc: false }, ...extra })
+
+  it('recognises the pull requests the agent opened by their branch', () => {
+    expect(agentPull(pull)).toBe(true)
+    expect(agentPull(pull, 'readme-title-cnb')).toBe(true)
+    expect(agentPull(pull, 'someone-else')).toBe(false)
+    expect(agentPull({ ...pull, head: { ref: 'feature/x' } })).toBe(false)
+    expect(agentPull({ ...pull, head: undefined })).toBe(false)
+  })
+
+  it('turns a review comment into an addressed Trigger on the pull thread', () => {
+    const trigger = pullCommentTrigger(comment('7', '@hongqing.liu(刘洪青) 这里再改一下'), pull, agent)!
+    expect(trigger.threads).toEqual([cnbPullThread('2')])
+    expect(trigger.addressed).toBe('mention')
+    expect(trigger.human).toBe(true)
+    expect(trigger.channel?.thread).toBe('cnb:pull:2')
+    expect(trigger.channel?.address).toEqual({ repository: 'group/sub/repo', number: '2', cli: 'cnb-agent', kind: 'pull' })
+    expect(trigger.meta.kind).toBe('pull-comment')
+    expect(trigger.url).toBe(cnbPullPage('group/sub/repo', '2'))
+  })
+
+  it('drops the agent own marked reply and unmapped comments', () => {
+    expect(pullCommentTrigger(comment('8', '已改好\n\n<!-- dsh-superagent:abc -->'), pull, agent)).toBeUndefined()
+    expect(pullCommentTrigger(comment('9', '   '), pull, agent)).toBeUndefined()
+  })
+
+  it('keeps a review remark without a mention as an unaddressed Trigger', () => {
+    expect(pullCommentTrigger(comment('10', '这里缩进不对'), pull, agent)!.addressed).toBeUndefined()
+  })
+
+  it('names the pull thread and page', () => {
+    expect(cnbPullThreadId('2')).toBe('pull:2')
+    expect(cnbPullThread('2')).toEqual({ source: 'cnb', id: 'pull:2' })
+    expect(cnbPullPage('group/sub/repo', '2')).toBe('https://cnb.cool/group/sub/repo/-/pull/2')
   })
 })
