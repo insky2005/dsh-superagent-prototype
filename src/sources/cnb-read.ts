@@ -38,14 +38,14 @@ async function readActivities(ctx: SourceContext, config: CnbConfig, issue: CnbI
   return z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '/latest/' + known))
 }
 /** One poll round: deliver each new comment of each moved Issue, then advance the cursors. */
-export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<{ issues: number; triggers: number }> {
+export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<{ issues: number; pulls: number; triggers: number }> {
   const since = ctx.state.get(KV.cnb.since) ?? new Date(0).toISOString()
   const started = new Date().toISOString()
   const agent: CnbAgent = { repository: config.repository, cli: config.cli, agentUsername: config.agentUsername }
   const issues = await readIssues(ctx, config, since)
   let triggers = 0
   for (const issue of issues) {
-    if (signal.aborted) return { issues: issues.length, triggers }
+    if (signal.aborted) return { issues: issues.length, pulls: 0, triggers }
     ctx.threads.describe(threadKey(cnbThread(issue.number)), { label: '#' + issue.number + ' ' + (issue.title ?? ''),
       url: cnbPage(config.repository, issue.number) })
     const activities = await readActivities(ctx, config, issue)
@@ -59,9 +59,10 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
     }
     if (highest) ctx.state.set(KV.cnb.cursor(issue.number), highest)
   }
-  triggers += await pollPulls(ctx, config, agent, since, signal)
+  const pulls = await pollPulls(ctx, config, agent, since, signal)
+  triggers += pulls.triggers
   ctx.state.set(KV.cnb.since, started)
-  return { issues: issues.length, triggers }
+  return { issues: issues.length, pulls: pulls.count, triggers }
 }
 /** Polls the Source until aborted; reports readiness, waiting for settings, or consecutive failures as source health. */
 export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise<void> {
@@ -76,7 +77,7 @@ export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise
         const round = await pollRound(ctx, config, signal)
         failures = 0
         ctx.report('cnb', { state: 'ready',
-          detail: 'reads ' + config.repository + ' every ' + config.pollSeconds + 's; ' + round.issues + ' issue(s), ' + round.triggers + ' trigger(s)', at })
+          detail: 'reads ' + config.repository + ' every ' + config.pollSeconds + 's; ' + round.issues + ' issue(s), ' + round.pulls + ' pull(s), ' + round.triggers + ' trigger(s)', at })
       } catch (error) {
         failures += 1
         ctx.report('cnb', { state: failures >= 2 ? 'error' : 'starting', detail: failures + ' failed polls; last: ' + String(error), at })
@@ -124,26 +125,27 @@ async function readPulls(ctx: SourceContext, config: CnbConfig, since: string): 
     '/' + config.repository + '/-/pulls?state=open&order_by=-updated_at&page_size=' + String(config.pageSize)))
   return rows.filter(pull => agentPull(pull) && (pull.last_acted_at ?? pull.created_at ?? '') > since)
 }
-/** Comments after a cursor; the cursor is the newest comment time seen, so a fresh install starts from the latest. */
+/**
+ * Comments after this pull's cursor. Unlike Issues, a first sight delivers every comment: Triggers are content-keyed,
+ * so the engine drops a repeat, and a review remark that predates the first poll is still worth answering.
+ */
 async function readPullComments(ctx: SourceContext, config: CnbConfig, number: string): Promise<CnbPullComment[]> {
   const cursorKey = KV.cnb.cursor('pull:' + number)
   const known = ctx.state.get(cursorKey)
   const rows = z.array(PullCommentSchema).parse(await cnbRequest(ctx, config.cli, 'GET',
     '/' + config.repository + '/-/pulls/' + number + '/comments?page_size=100'))
   const ordered = [...rows].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''))
-  if (known === undefined) {
-    const newest = ordered.at(-1)?.created_at
-    if (newest) ctx.state.set(cursorKey, newest)
-    return []
-  }
-  return ordered.filter(comment => (comment.created_at ?? '') > known)
+  const fresh = known === undefined ? ordered : ordered.filter(comment => (comment.created_at ?? '') > known)
+  const newest = ordered.at(-1)?.created_at
+  if (newest) ctx.state.set(cursorKey, newest)
+  return fresh
 }
 /** Delivers the new comments of the pull requests the agent opened and advances their cursors. */
-async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent, since: string, signal: AbortSignal): Promise<number> {
+async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent, since: string, signal: AbortSignal): Promise<{ count: number; triggers: number }> {
   const pulls = await readPulls(ctx, config, since)
   let triggers = 0
   for (const pull of pulls) {
-    if (signal.aborted) return triggers
+    if (signal.aborted) return { count: pulls.length, triggers }
     ctx.threads.describe(threadKey(cnbPullThread(pull.number)), { label: 'MR #' + pull.number + ' ' + (pull.title ?? ''),
       url: cnbPullPage(config.repository, pull.number) })
     for (const comment of await readPullComments(ctx, config, pull.number)) {
@@ -152,8 +154,6 @@ async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent,
       await ctx.receive(trigger)
       triggers += 1
     }
-    const newest = ctx.state.get(KV.cnb.cursor('pull:' + pull.number))
-    if (newest) ctx.state.set(KV.cnb.cursor('pull:' + pull.number), newest)
   }
-  return triggers
+  return { count: pulls.length, triggers }
 }

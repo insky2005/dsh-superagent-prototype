@@ -126,6 +126,8 @@ describe('CNB pull requests', () => {
   it('recognises the pull requests the agent opened by their branch', () => {
     expect(agentPull(pull)).toBe(true)
     expect(agentPull(pull, 'readme-title-cnb')).toBe(true)
+    expect(agentPull({ ...pull, head: { ref: 'refs/heads/agent/readme-title-cnb' } })).toBe(true)
+    expect(agentPull({ ...pull, head: { ref: 'refs/heads/agent/readme-title-cnb' } }, 'readme-title-cnb')).toBe(true)
     expect(agentPull(pull, 'someone-else')).toBe(false)
     expect(agentPull({ ...pull, head: { ref: 'feature/x' } })).toBe(false)
     expect(agentPull({ ...pull, head: undefined })).toBe(false)

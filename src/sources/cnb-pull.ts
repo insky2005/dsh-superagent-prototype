@@ -29,7 +29,10 @@ export type CnbPullComment = z.infer<typeof PullCommentSchema>
 export const AGENT_BRANCH = 'agent/'
 /** True for a pull request the agent opened: its head branch carries the ticket name. */
 export const agentPull = (pull: CnbPull, name?: string): boolean => {
-  const ref = pull.head?.ref ?? ''
+  // CNB answers the fully qualified ref (refs/heads/agent/<ticket>); the bare form shows up in other responses.
+  const raw = pull.head?.ref ?? ''
+  const prefix = 'refs/heads/'
+  const ref = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw
   return ref.startsWith(AGENT_BRANCH) && (name === undefined || ref.slice(AGENT_BRANCH.length) === name)
 }
 /**
