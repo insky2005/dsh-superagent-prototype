@@ -119,11 +119,11 @@ export const cnbThreadContext: ThreadContext<CnbConfig> = {
   },
 }
 
-/** Reads the open pull requests the agent opened since the last round. */
-async function readPulls(ctx: SourceContext, config: CnbConfig, since: string): Promise<CnbPull[]> {
+/** Reads the open pull requests the agent opened, newest activity first. */
+async function readPulls(ctx: SourceContext, config: CnbConfig): Promise<CnbPull[]> {
   const rows = z.array(PullSchema).parse(await cnbRequest(ctx, config.cli, 'GET',
     '/' + config.repository + '/-/pulls?state=open&order_by=-updated_at&page_size=' + String(config.pageSize)))
-  return rows.filter(pull => agentPull(pull) && (pull.last_acted_at ?? pull.created_at ?? '') > since)
+  return rows.filter(pull => agentPull(pull))
 }
 /**
  * Comments after this pull's cursor. Unlike Issues, a first sight delivers every comment: Triggers are content-keyed,
@@ -142,10 +142,16 @@ async function readPullComments(ctx: SourceContext, config: CnbConfig, number: s
 }
 /** Delivers the new comments of the pull requests the agent opened and advances their cursors. */
 async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent, since: string, signal: AbortSignal): Promise<{ count: number; triggers: number }> {
-  const pulls = await readPulls(ctx, config, since)
+  const pulls = await readPulls(ctx, config)
   let triggers = 0
+  let seen = 0
   for (const pull of pulls) {
-    if (signal.aborted) return { count: pulls.length, triggers }
+    if (signal.aborted) return { count: seen, triggers }
+    // This pull's own cursor decides whether it moved: a comment that arrived before the previous round must still
+    // be delivered, which a global watermark would have dropped.
+    const cursor = ctx.state.get(KV.cnb.cursor('pull:' + pull.number))
+    if (cursor !== undefined && (pull.last_acted_at ?? '') <= cursor) continue
+    seen += 1
     ctx.threads.describe(threadKey(cnbPullThread(pull.number)), { label: 'MR #' + pull.number + ' ' + (pull.title ?? ''),
       url: cnbPullPage(config.repository, pull.number) })
     for (const comment of await readPullComments(ctx, config, pull.number)) {
@@ -155,5 +161,5 @@ async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent,
       triggers += 1
     }
   }
-  return { count: pulls.length, triggers }
+  return { count: seen, triggers }
 }
