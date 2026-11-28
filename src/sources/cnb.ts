@@ -34,6 +34,8 @@ export const cnbKind: SourceKind<CnbConfig> = {
       hint: { zh: '命令名或绝对路径。它按 <命令> <METHOD> <路径> [JSON 正文] 调用并打印 JSON，内部用只能访问这个仓库的令牌。保存后重启 dsh-superagent。', en: 'A command name or absolute path, called as <command> <METHOD> <path> [JSON body] and printing JSON; it uses a token limited to this repository. Saving restarts dsh-superagent.' } },
     { key: 'agentUsername', type: 'text', pattern: '[A-Za-z0-9._-]+', label: { zh: '智能体的用户名', en: 'Agent username' },
       hint: { zh: '这个账号在 CNB 上的用户名。评论里写成 @用户名(显示名) 即视为 @ 了智能体。', en: 'The agent account\'s CNB username. A comment naming it as @username(display name) addresses the agent.' } },
+    { key: 'tokenFile', type: 'text', advanced: true, label: { zh: 'PAT 文件（worker 推送用）', en: 'PAT file (worker pushes)' },
+      hint: { zh: '只含令牌的文件绝对路径。worker 的 git 用它向 cnb.cool 认证，推送就不再依赖操作者的钥匙串；留空则沿用操作者自己的 git 配置。', en: 'Absolute path of a file holding only the token. A worker git uses it for cnb.cool so pushes no longer depend on the operator keychain; empty leaves the operator git setup in charge.' } },
     { key: 'pollSeconds', type: 'number', min: 30, max: 3600, advanced: true, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' },
       hint: { zh: 'CNB 没有 webhook，所以按这个间隔轮询 Issue 的活动流。', en: 'CNB has no webhook, so Issue activity is polled at this interval.' } },
     { key: 'pageSize', type: 'number', min: 1, max: 100, advanced: true, label: { zh: '每页数量', en: 'Items per page' },
@@ -65,8 +67,12 @@ export const cnbKind: SourceKind<CnbConfig> = {
           { key: 'name', type: 'text', label: { zh: '名字', en: 'Name' }, optional: true }] },
     ],
     explicit: { zh: '名单内的用户在 Issue 评论里 @ 智能体，是明确的请求，不需要配置。', en: "A user on the list who mentions the agent in an Issue comment makes an explicit request; that needs no setting." },
-    rows: () => [{ id: 'issue-comment', label: { zh: 'Issue 评论', en: 'Issue comments' }, note: { zh: '仅 @ 智能体', en: 'Mentions only' },
-      cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } }],
+    rows: () => [
+      { id: 'issue-comment', label: { zh: 'Issue 评论', en: 'Issue comments' }, note: { zh: '仅 @ 智能体', en: 'Mentions only' },
+        cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } },
+      { id: 'pull-comment', label: { zh: '合并请求评论', en: 'Merge request comments' }, note: { zh: '仅 @ 智能体', en: 'Mentions only' },
+        cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } },
+    ],
   },
   environment: {
     variables: [
