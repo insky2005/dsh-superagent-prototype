@@ -4,7 +4,8 @@ import { threadKey } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import type { CnbConfig } from './cnb.ts'
 import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, pullCommentTrigger, type CnbPull, type CnbPullComment } from './cnb-pull.ts'
-import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, type CnbActivity, type CnbAgent } from './cnb-trigger.ts'
+import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, type CnbActivity, type CnbAgent, type CnbIssueDetail }
+  from './cnb-trigger.ts'
 import type { SourceContext } from './host.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 import { pause } from './poll.ts'
@@ -37,7 +38,13 @@ async function readActivities(ctx: SourceContext, config: CnbConfig, issue: CnbI
   }
   return z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '/latest/' + known))
 }
-/** One poll round: deliver each new comment of each moved Issue, then advance the cursors. */
+/** Reads one Issue: an 'opened' activity carries no title or body, so its Trigger needs this read. */
+async function readIssueDetail(ctx: SourceContext, config: CnbConfig, number: string): Promise<CnbIssueDetail> {
+  const issue = IssueDetailSchema.parse(await cnbRequest(ctx, config.cli, 'GET',
+    '/' + config.repository + '/-/issues/' + number))
+  return { number: issue.number, title: issue.title ?? '', body: issue.body ?? '', created_at: issue.created_at ?? undefined }
+}
+/** One poll round: deliver each new activity of each moved Issue, then advance the cursors. */
 export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<{ issues: number; pulls: number; triggers: number }> {
   const since = ctx.state.get(KV.cnb.since) ?? new Date(0).toISOString()
   const started = new Date().toISOString()
@@ -50,9 +57,14 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
       url: cnbPage(config.repository, issue.number) })
     const activities = await readActivities(ctx, config, issue)
     let highest = ''
+    let detail: CnbIssueDetail | undefined
     for (const activity of activities) {
       if (activity.id > highest) highest = activity.id
-      const trigger = activityTrigger(activity, { number: issue.number, title: issue.title ?? '' }, agent)
+      // 'opened' carries no title or body, so read the Issue itself the first time this round needs it.
+      if (activity.type === 'opened') detail ??= await readIssueDetail(ctx, config, issue.number)
+      const trigger = activity.type === 'opened'
+        ? issueTrigger(activity, detail!, agent)
+        : activityTrigger(activity, { number: issue.number, title: issue.title ?? '' }, agent)
       if (!trigger) continue
       await ctx.receive(trigger)
       triggers += 1
@@ -92,7 +104,7 @@ const CommentSchema = z.looseObject({
   author: z.looseObject({ username: z.string(), nickname: z.string().nullish(), is_npc: z.boolean().nullish() }).nullish(),
 })
 const IssueDetailSchema = z.looseObject({ number: z.string(), title: z.string().nullish(), body: z.string().nullish(),
-  author: z.looseObject({ username: z.string() }).nullish() })
+  created_at: z.string().nullish(), author: z.looseObject({ username: z.string() }).nullish() })
 /** Normalizes one page of Issue comments; the Issue itself is the topic root. */
 const messagesOf = (comments: readonly z.infer<typeof CommentSchema>[], repository: string, number: string): ContextMessage[] =>
   comments.map(comment => ({ id: comment.id, from: comment.author?.username ?? '', at: comment.created_at ?? '',

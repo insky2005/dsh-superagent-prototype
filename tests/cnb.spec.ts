@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, mentions } from '../src/sources/cnb-trigger.ts'
+import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, issueTrigger, mentions } from '../src/sources/cnb-trigger.ts'
 import { cnbKind } from '../src/sources/cnb.ts'
 import { cnbThreadContext } from '../src/sources/cnb-read.ts'
 import { agentPull, cnbPullPage, cnbPullThread, cnbPullThreadId, pullCommentTrigger } from '../src/sources/cnb-pull.ts'
@@ -78,7 +78,7 @@ describe('CNB source kind', () => {
 })
 
 describe('CNB thread context', () => {
-  const config = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu', tokenFile: '', pollSeconds: 60, pageSize: 100 }
+  const config = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu', observeIssues: false, tokenFile: '', pollSeconds: 60, pageSize: 100 }
   const trigger = {
     id: 'trigger-1', source: 'cnb', threads: [cnbThread('1')], actor: { source: 'cnb', id: 'hongqing.liu' }, human: true,
     at: '2026-11-28T06:17:29.000Z', text: '改一下标题', meta: { number: '1', commentId: '42' },
@@ -158,5 +158,48 @@ describe('CNB pull requests', () => {
     expect(cnbPullThreadId('2')).toBe('pull:2')
     expect(cnbPullThread('2')).toEqual({ source: 'cnb', id: 'pull:2' })
     expect(cnbPullPage('group/sub/repo', '2')).toBe('https://cnb.cool/group/sub/repo/-/pull/2')
+  })
+})
+
+describe('CNB new Issues', () => {
+  const agent = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu' }
+  const opened = (username: string, at = '2026-11-28T12:13:31Z') => ({ id: '9' + username, type: 'opened',
+    actor: { username, is_npc: false }, submitted_at: at })
+  const detail = { number: '3', title: '[测试] 新需求', body: '正文第一段', created_at: '2026-11-28T12:13:31Z' }
+
+  it('turns a new Issue into a Trigger carrying the title and the body', () => {
+    const trigger = issueTrigger(opened('hongqing.liu'), detail, agent)!
+    expect(trigger.threads).toEqual([{ source: 'cnb', id: 'issue:3' }])
+    expect(trigger.text).toContain('[测试] 新需求')
+    expect(trigger.text).toContain('正文第一段')
+    expect(trigger.meta.kind).toBe('issue')
+    expect(trigger.at).toBe('2026-11-28T12:13:31Z')
+    expect(trigger.addressed).toBeUndefined()
+  })
+
+  it('addresses the agent only when the body mentions it', () => {
+    const mentioning = { ...detail, body: '@hongqing.liu(刘洪青) 帮我改个标题' }
+    expect(issueTrigger(opened('hongqing.liu'), mentioning, agent)!.addressed).toBe('mention')
+  })
+
+  it('ignores an Issue the agent wrote, and other activity types', () => {
+    // Single-account deployments share the CNB account, so the marker, not the name, marks the agent's own text.
+    const own = { ...detail, body: '自动生成 <!-- dsh-superagent:abc -->' }
+    expect(issueTrigger(opened('hongqing.liu'), own, agent)).toBeUndefined()
+    expect(issueTrigger({ ...opened('hongqing.liu'), type: 'commented' }, detail, agent)).toBeUndefined()
+  })
+
+  it('admits a new Issue only on a mention unless observeIssues is on', () => {
+    const meta = { kind: 'issue' }
+    expect(cnbKind.scope!({ meta }, { ...agent, observeIssues: false } as never)).toEqual({ listened: true, observed: false, row: 'issue' })
+    expect(cnbKind.scope!({ meta }, { ...agent, observeIssues: true } as never)).toEqual({ listened: true, observed: true, row: 'issue' })
+  })
+
+  it('shows the new-Issue row in the admission table', () => {
+    const rows = cnbKind.policy!.rows!({ observeIssues: true })
+    const issue = rows.find(row => row.id === 'issue')!
+    expect(issue.cells.unlistedAddressed).toBe(true)
+    expect(issue.cells.unlistedUnaddressed).toBe(true)
+    expect(rows.find(row => row.id === 'issue')!.note).toEqual({ zh: '全部', en: 'All' })
   })
 })

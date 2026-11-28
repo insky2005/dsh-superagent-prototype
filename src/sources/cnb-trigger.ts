@@ -64,3 +64,31 @@ export function activityTrigger(activity: CnbActivity, issue: CnbIssue, agent: C
       commentId: payload.success ? payload.data.comment_id ?? '' : '' },
   }
 }
+
+/** The Issue detail an 'opened' activity needs: CNB's activity payload carries neither title nor body. */
+export interface CnbIssueDetail { number: string; title?: string; body?: string; created_at?: string }
+/**
+ * Builds the Trigger of an Issue's 'opened' activity, mirroring the GitHub source: the text is the title plus the body,
+ * and only a mention in the body addresses the agent. An Issue the agent opened itself is not work.
+ */
+export function issueTrigger(activity: CnbActivity, issue: CnbIssueDetail, agent: CnbAgent): Trigger | undefined {
+  if (activity.type !== 'opened') return undefined
+  const username = activity.actor?.username ?? ''
+  const body = issue.body ?? ''
+  // A single-account deployment (agent and operator share one CNB account) cannot tell itself apart by name, so an
+  // Issue the agent wrote is recognised by the marker its Channel appends; anything else counts as a person.
+  if (username.toLowerCase() === agent.agentUsername.toLowerCase() && body.includes('dsh-superagent:')) return undefined
+  return {
+    id: key('cnb-issue', agent.repository, issue.number),
+    source: SOURCE,
+    threads: [cnbThread(issue.number)],
+    actor: { source: SOURCE, id: username },
+    human: !activity.actor?.is_npc,
+    at: issue.created_at ?? realTime(activity.submitted_at),
+    text: (issue.title ?? '') + '\n\n' + body,
+    ...(mentions(body, agent.agentUsername) ? { addressed: 'mention' as const } : {}),
+    channel: cnbChannel(agent.repository, issue.number, agent.cli),
+    url: cnbPage(agent.repository, issue.number),
+    meta: { number: issue.number, kind: 'issue', title: issue.title ?? '' },
+  }
+}

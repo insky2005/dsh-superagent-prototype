@@ -16,6 +16,8 @@ const CnbConfigSchema = z.object({
   cli: z.string().trim().default(''),
   /** The agent's CNB username; a comment addresses the agent by naming it after '@'. */
   agentUsername: z.string().trim().regex(/^([A-Za-z0-9._-]*)$/, 'username').default(''),
+  /** Receive Issues opened without a mention; the Policy's admission table decides whether they become candidates. */
+  observeIssues: z.boolean().default(false),
   /** PAT file the worker git credential helper reads to push; empty leaves pushes to the operator's own git setup. */
   tokenFile: z.string().trim().default(''),
   pollSeconds: z.number().int().min(30).max(3600).default(60),
@@ -34,6 +36,8 @@ export const cnbKind: SourceKind<CnbConfig> = {
       hint: { zh: '命令名或绝对路径。它按 <命令> <METHOD> <路径> [JSON 正文] 调用并打印 JSON，内部用只能访问这个仓库的令牌。保存后重启 dsh-superagent。', en: 'A command name or absolute path, called as <command> <METHOD> <path> [JSON body] and printing JSON; it uses a token limited to this repository. Saving restarts dsh-superagent.' } },
     { key: 'agentUsername', type: 'text', pattern: '[A-Za-z0-9._-]+', label: { zh: '智能体的用户名', en: 'Agent username' },
       hint: { zh: '这个账号在 CNB 上的用户名。评论里写成 @用户名(显示名) 即视为 @ 了智能体。', en: 'The agent account\'s CNB username. A comment naming it as @username(display name) addresses the agent.' } },
+    { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new Issues in the repository' },
+      hint: { zh: '打开后，没有 @ 智能体的新 Issue 也会收到，由策略的接收表决定是否成为候选。从打开的时候开始，不读以前的。', en: 'New Issues that do not mention the agent are received too, and the Policy table decides whether they become candidates. Starts when switched on; earlier ones are not read.' } },
     { key: 'tokenFile', type: 'text', advanced: true, label: { zh: 'PAT 文件（worker 推送用）', en: 'PAT file (worker pushes)' },
       hint: { zh: '只含令牌的文件绝对路径。worker 的 git 用它向 cnb.cool 认证，推送就不再依赖操作者的钥匙串；留空则沿用操作者自己的 git 配置。', en: 'Absolute path of a file holding only the token. A worker git uses it for cnb.cool so pushes no longer depend on the operator keychain; empty leaves the operator git setup in charge.' } },
     { key: 'pollSeconds', type: 'number', min: 30, max: 3600, advanced: true, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' },
@@ -43,8 +47,10 @@ export const cnbKind: SourceKind<CnbConfig> = {
   ],
   health: ['cnb'],
   // One repository, so every Trigger the kind produces belongs to its single receiving scope.
-  scope: input => ({ listened: true, observed: false,
-    row: input.meta.kind === 'pull-comment' ? 'pull-comment' : 'issue-comment' }),
+  // A new Issue is a candidate only when observeIssues is on; otherwise it must address the agent to pass the gate.
+  scope: (input, config) => input.meta.kind === 'issue'
+    ? { listened: true, observed: config.observeIssues, row: 'issue' }
+    : { listened: true, observed: false, row: input.meta.kind === 'pull-comment' ? 'pull-comment' : 'issue-comment' },
   // Replies go to the Issue the request came from; the address carries the CLI that must run as the agent's account.
   channel: { send: sendCnb, link: cnbLink },
   // Assessments read the Issue body and its comments, so "改上面那个" has something to point at.
@@ -67,12 +73,20 @@ export const cnbKind: SourceKind<CnbConfig> = {
           { key: 'name', type: 'text', label: { zh: '名字', en: 'Name' }, optional: true }] },
     ],
     explicit: { zh: '名单内的用户在 Issue 评论里 @ 智能体，是明确的请求，不需要配置。', en: "A user on the list who mentions the agent in an Issue comment makes an explicit request; that needs no setting." },
-    rows: () => [
+    rows: stored => {
+      const config = CnbConfigSchema.partial().parse(stored)
+      // Mirrors GitHub: a new Issue is received on a mention, or for every sender once observeIssues is on.
+      const observed = config.observeIssues === true
+      return [
+      { id: 'issue', label: { zh: '新 Issue', en: 'New Issues' },
+        note: observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: 'Mentions only' },
+        cells: { listedUnaddressed: observed, unlistedAddressed: true, unlistedUnaddressed: observed } },
       { id: 'issue-comment', label: { zh: 'Issue 评论', en: 'Issue comments' }, note: { zh: '仅 @ 智能体', en: 'Mentions only' },
         cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } },
       { id: 'pull-comment', label: { zh: '合并请求评论', en: 'Merge request comments' }, note: { zh: '仅 @ 智能体', en: 'Mentions only' },
         cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } },
-    ],
+      ]
+    },
   },
   environment: {
     variables: [
