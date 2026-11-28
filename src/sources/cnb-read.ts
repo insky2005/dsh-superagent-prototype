@@ -25,16 +25,20 @@ async function readIssues(ctx: SourceContext, config: CnbConfig, since: string):
   return rows.filter(issue => (issue.last_acted_at ?? issue.created_at ?? '') > since)
 }
 /** Reads what happened on one Issue after its cursor, and establishes that cursor on first sight without replaying history. */
-async function readActivities(ctx: SourceContext, config: CnbConfig, issue: CnbIssueRow): Promise<CnbActivity[]> {
+async function readActivities(ctx: SourceContext, config: CnbConfig, issue: CnbIssueRow, since: string,
+  deliverFirstSight: boolean): Promise<CnbActivity[]> {
   const cursorKey = KV.cnb.cursor(issue.number)
   const base = '/' + config.repository + '/-/issues/' + issue.number + '/activities'
   const known = ctx.state.get(cursorKey)
   if (known === undefined) {
-    // First sight: take the newest activity id as the baseline, so a fresh install never answers old comments.
-    const newest = z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '?page_size=1'))
-    const id = newest.at(-1)?.id
+    // First sight takes the newest activity as the baseline, so a fresh install never answers an old conversation.
+    const seen = z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '?page_size=10'))
+    const id = seen.at(-1)?.id
     if (id) ctx.state.set(cursorKey, id)
-    return []
+    // An Issue created after this source's watermark was never seen, so its own 'opened' activity is the request:
+    // hand the read back instead of dropping it with the baseline. A first run (no watermark yet) stays a baseline, and
+    // an older Issue's history is never replayed.
+    return deliverFirstSight && (issue.created_at ?? '') > since ? seen : []
   }
   return z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '/latest/' + known))
 }
@@ -46,7 +50,8 @@ async function readIssueDetail(ctx: SourceContext, config: CnbConfig, number: st
 }
 /** One poll round: deliver each new activity of each moved Issue, then advance the cursors. */
 export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<{ issues: number; pulls: number; triggers: number }> {
-  const since = ctx.state.get(KV.cnb.since) ?? new Date(0).toISOString()
+  const watermark = ctx.state.get(KV.cnb.since)
+  const since = watermark ?? new Date(0).toISOString()
   const started = new Date().toISOString()
   const agent: CnbAgent = { repository: config.repository, cli: config.cli, agentUsername: config.agentUsername }
   const issues = await readIssues(ctx, config, since)
@@ -55,7 +60,7 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
     if (signal.aborted) return { issues: issues.length, pulls: 0, triggers }
     ctx.threads.describe(threadKey(cnbThread(issue.number)), { label: '#' + issue.number + ' ' + (issue.title ?? ''),
       url: cnbPage(config.repository, issue.number) })
-    const activities = await readActivities(ctx, config, issue)
+    const activities = await readActivities(ctx, config, issue, since, watermark !== undefined)
     let highest = ''
     let detail: CnbIssueDetail | undefined
     for (const activity of activities) {

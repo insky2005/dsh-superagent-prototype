@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, issueTrigger, mentions } from '../src/sources/cnb-trigger.ts'
 import { cnbKind } from '../src/sources/cnb.ts'
-import { cnbThreadContext } from '../src/sources/cnb-read.ts'
+import { cnbThreadContext, pollRound } from '../src/sources/cnb-read.ts'
 import { agentPull, cnbPullPage, cnbPullThread, cnbPullThreadId, pullCommentTrigger } from '../src/sources/cnb-pull.ts'
 
 const agent = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu' }
@@ -201,5 +201,51 @@ describe('CNB new Issues', () => {
     expect(issue.cells.unlistedAddressed).toBe(true)
     expect(issue.cells.unlistedUnaddressed).toBe(true)
     expect(rows.find(row => row.id === 'issue')!.note).toEqual({ zh: '全部', en: 'All' })
+  })
+})
+
+describe('CNB first sight of an Issue', () => {
+  const config = { repository: 'group/sub/repo', cli: 'cnb', agentUsername: 'hongqing.liu', observeIssues: false,
+    tokenFile: '', pollSeconds: 60, pageSize: 100 }
+  const openedActivity = { id: '11', type: 'opened', actor: { username: 'hongqing.liu', is_npc: false }, submitted_at: '2026-11-28T16:25:15Z' }
+
+  /** A SourceContext stub that answers the poll's reads in call order: issues, activities, detail, pulls. */
+  const context = (answers: unknown[], received: unknown[], since?: string) => {
+    const stored = new Map<string, string>()
+    if (since !== undefined) stored.set('cnb-since', since)
+    return {
+      state: { get: (key: string) => stored.get(key), set: (key: string, value: string) => stored.set(key, value) },
+      commands: { run: async () => JSON.stringify(answers.shift() ?? []) },
+      threads: { describe: () => {} },
+      receive: async (trigger: unknown) => { received.push(trigger) },
+      config: () => config,
+      configured: () => true,
+    }
+  }
+
+  it('delivers the opened activity of an Issue created after the watermark', async () => {
+    const received: Array<{ meta: Record<string, unknown>; addressed?: string }> = []
+    const ctx = context([
+      [{ number: '5', title: '新需求', created_at: '2026-11-28T16:25:15Z', last_acted_at: '2026-11-28T16:25:15Z' }],
+      [openedActivity],
+      { number: '5', title: '新需求', body: '@hongqing.liu(刘洪青) 改标题', created_at: '2026-11-28T16:25:15Z' },
+      [],
+    ], received as unknown[], '2026-11-28T16:24:00Z')
+    const round = await pollRound(ctx as never, config as never, new AbortController().signal)
+    expect(round.triggers).toBe(1)
+    expect(received[0]!.meta.kind).toBe('issue')
+    expect(received[0]!.addressed).toBe('mention')
+  })
+
+  it('drops an older Issue whose cursor is first seen', async () => {
+    const received: unknown[] = []
+    const ctx = context([
+      [{ number: '4', title: '老 issue', created_at: '2026-11-01T00:00:00Z', last_acted_at: '2026-11-28T16:25:00Z' }],
+      [{ ...openedActivity, id: '10' }],
+      [],
+    ], received, '2026-11-28T16:24:00Z')
+    const round = await pollRound(ctx as never, config as never, new AbortController().signal)
+    expect(round.triggers).toBe(0)
+    expect(received).toHaveLength(0)
   })
 })
