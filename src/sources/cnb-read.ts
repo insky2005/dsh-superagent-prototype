@@ -7,6 +7,7 @@ import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, p
   type CnbPull, type CnbPullComment } from './cnb-pull.ts'
 import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, type CnbActivity, type CnbAgent,
   type CnbIssueDetail } from './cnb-trigger.ts'
+import { StatusSchema, branchCiTrigger, ciCounts, ciFact, ciFailures, ciSummary, type CiSnapshot } from './cnb-ci.ts'
 import type { SourceContext } from './host.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 import { pause } from './poll.ts'
@@ -59,6 +60,40 @@ async function readIssueDetail(ctx: SourceContext, config: CnbConfig, number: st
     '/' + config.repository + '/-/issues/' + number))
   return { number: issue.number, title: issue.title ?? '', body: issue.body ?? '', created_at: issue.created_at ?? undefined }
 }
+/** The URL of a commit in the CNB web interface. */
+const cnbCommit = (repository: string, sha: string): string => 'https://cnb.cool/' + repository + '/-/commit/' + sha
+/**
+ * Reads the configured branch's head and the statuses of that commit, and reports a change in the set of failing checks
+ * once. The first read after the switch goes on establishes the baseline, so switching it on never reports the past.
+ */
+async function pollBranchCi(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<number> {
+  const branch = config.ciBranch
+  const ref = z.looseObject({ commit: z.looseObject({ sha: z.string() }) }).parse(
+    await cnbRequest(ctx, config.cli, 'GET', '/' + config.repository + '/-/branches/' + encodeURIComponent(branch)))
+  const snapshot: CiSnapshot = { head: ref.commit.sha, statuses: z.array(StatusSchema).parse(
+    await cnbRequest(ctx, config.cli, 'GET', '/' + config.repository + '/-/commits/' + ref.commit.sha + '/statuses')) }
+  if (signal.aborted) return 0
+  const previous = ctx.state.get(KV.cnb.branchCi)
+  // A different branch (or the first read) has no history to compare with, so this read is the baseline.
+  const known = previous?.branch === branch ? previous.failures : undefined
+  const failures = ciFailures(snapshot)
+  const counts = ciCounts(snapshot)
+  // Previous failures stand while checks still run, so a recovery is reported only once everything passes.
+  const now = failures.length || !counts.running ? failures : known ?? []
+  let revision = previous?.revision ?? 0
+  let triggers = 0
+  if (known && JSON.stringify(now) !== JSON.stringify(known)) {
+    revision += 1
+    ctx.threads.describe(threadKey({ source: SOURCE, id: 'ci:' + branch }),
+      { label: 'CI on ' + branch, facts: { ci: ciFact(counts) } })
+    await ctx.receive(branchCiTrigger(branch, snapshot.head, revision,
+      ciSummary(snapshot, branch, '/' + config.repository + '/-/commits/' + snapshot.head + '/statuses'),
+      cnbCommit(config.repository, snapshot.head)))
+    triggers += 1
+  }
+  ctx.state.set(KV.cnb.branchCi, { branch, sha: snapshot.head, failures: now, revision })
+  return triggers
+}
 /** What one poll round read and produced, for the health line the panel shows. */
 export interface Round { issues: number; pulls: number; triggers: number; ended: number }
 /** One poll round: deliver each new activity of each moved Issue, then advance the cursors. */
@@ -75,6 +110,7 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
   // A closed Issue drops out of the open listing but still takes comments, so the closed ones are read as well.
   const closed = (await readIssues(ctx, config, since, 'closed')).filter(issue => !issues.some(open => open.number === issue.number))
   triggers += await deliverIssues(ctx, config, closed, since, watermark !== undefined, agent, signal)
+  if (config.observeCi) triggers += await pollBranchCi(ctx, config, signal)
   ctx.state.set(KV.cnb.since, started)
   return { issues: issues.length + closed.length, pulls: pulls.count, triggers, ended: pulls.ended }
 }

@@ -3,6 +3,7 @@ import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, issueTrig
 import { cnbKind } from '../src/sources/cnb.ts'
 import { cnbThreadContext, pollRound } from '../src/sources/cnb-read.ts'
 import { agentPull, cnbPullPage, cnbPullThread, cnbPullThreadId, pullCommentTrigger, pullTrigger } from '../src/sources/cnb-pull.ts'
+import { ciCounts, ciFailures, ciSummary, type CiSnapshot } from '../src/sources/cnb-ci.ts'
 
 const agent = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu' }
 const issue = { number: '1', title: 'Welcome' }
@@ -239,11 +240,16 @@ describe('CNB merge requests', () => {
 
   it('shows a row for every receiving scope, and configurable cells only where the Source receives', () => {
     const off = cnbKind.policy!.rows!({})
-    expect(off.map(row => row.id)).toEqual(['issue', 'pull', 'issue-comment', 'pull-comment'])
-    expect(off.every(row => !row.cells.listedUnaddressed && !row.cells.unlistedUnaddressed && row.cells.unlistedAddressed)).toBe(true)
+    expect(off.map(row => row.id)).toEqual(['issue', 'pull', 'issue-comment', 'pull-comment', 'ci'])
+    // Every comment and Issue row takes a mention even when closed; the CI row has no sender at all.
+    expect(off.slice(0, 4).every(row => !row.cells.listedUnaddressed && !row.cells.unlistedUnaddressed && row.cells.unlistedAddressed)).toBe(true)
     const on = cnbKind.policy!.rows!({ observePulls: true, observeComments: true })
     expect(on.find(row => row.id === 'pull')!.cells).toEqual({ listedUnaddressed: true, unlistedAddressed: true, unlistedUnaddressed: true })
     expect(on.find(row => row.id === 'pull-comment')!.note).toEqual({ zh: '全部', en: 'All' })
+    // CI has no sender: only the cell of a sender off the list applies, and it is configurable once the switch is on.
+    expect(off.find(row => row.id === 'ci')).toEqual({ id: 'ci', label: { zh: '默认分支的 CI', en: 'Default branch CI' },
+      note: { zh: '不接收', en: 'Not received' }, cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } })
+    expect(cnbKind.policy!.rows!({ observeCi: true }).find(row => row.id === 'ci')!.cells.unlistedUnaddressed).toBe(true)
   })
 
   it('finds an Issue or a merge request Thread by its number', () => {
@@ -438,5 +444,66 @@ describe('CNB merge request lifecycle', () => {
     const kept = await round([[], [], own({ state: 'open' })], ['9'])
     expect(kept.closed).toEqual([])
     expect(kept.stored.get('cnb-open-pulls')).toEqual(['9'])
+  })
+})
+
+describe('CNB default branch CI', () => {
+  const base = { repository: 'group/sub/repo', cli: 'cnb', agentUsername: 'hongqing.liu', observeIssues: false,
+    observePulls: false, observeComments: false, observeCi: true, ciBranch: 'main', tokenFile: '', pollSeconds: 60, pageSize: 100 }
+  const snapshot = (states: Array<[string, string]>): CiSnapshot =>
+    ({ head: '3851ef4ebb39116a1fe1d50a470f74217142c619', statuses: states.map(([name, state]) => ({ name, state })) })
+
+  it('tells a failure from a pass and from a check still running', () => {
+    const runs = snapshot([['build', 'success'], ['lint', 'failure'], ['deploy', 'pending']])
+    expect(ciFailures(runs)).toEqual(['lint'])
+    expect(ciCounts(runs)).toEqual({ failed: 1, running: 1 })
+    expect(ciSummary(runs, 'main', '/read')).toContain('CI failed 1/3 on main at 3851ef4: lint; 1 still running')
+    expect(ciSummary(snapshot([['build', 'success']]), 'main', '/read')).toContain('CI passed 1/1')
+    // A state CNB adds later counts as running rather than as a pass.
+    expect(ciCounts(snapshot([['build', 'queued_v2']]))).toEqual({ failed: 0, running: 1 })
+  })
+
+  /** Runs one round over a stub whose state outlives the round, as the Source's does. */
+  const harness = () => {
+    const stored = new Map<string, unknown>()
+    const received: Array<{ meta: Record<string, unknown>; text: string }> = []
+    const run = async (statuses: unknown[]) => {
+      const answers: unknown[] = [[], [], [], { commit: { sha: '3851ef4ebb39116a1fe1d50a470f74217142c619' } }, statuses]
+      const ctx = {
+        state: { get: (key: string) => stored.get(key), set: (key: string, value: unknown) => stored.set(key, value) },
+        commands: { run: async () => JSON.stringify(answers.shift() ?? []) },
+        threads: { describe: () => {} },
+        receive: async (trigger: unknown) => { received.push(trigger as never) },
+        tickets: { open: () => [], bindThread: () => {}, threadClosed: () => {} },
+        config: () => base,
+        configured: () => true,
+      }
+      return pollRound(ctx as never, base as never, new AbortController().signal)
+    }
+    return { run, received, stored }
+  }
+
+  it('stays quiet on the first read, reports a new failure, and reports the recovery once', async () => {
+    const { run, received, stored } = harness()
+    // The first read is the baseline: switching CI on never reports the past.
+    expect((await run([{ name: 'build', state: 'success' }])).triggers).toBe(0)
+    expect((await run([{ name: 'build', state: 'failure' }])).triggers).toBe(1)
+    expect(received[0]!.meta).toMatchObject({ ci: true, branch: 'main', revision: 1 })
+    expect(received[0]!.text).toContain('CI failed 1/1 on main at 3851ef4: build')
+    // The same failure read again reports nothing.
+    expect((await run([{ name: 'build', state: 'failure' }])).triggers).toBe(0)
+    expect((await run([{ name: 'build', state: 'success' }])).triggers).toBe(1)
+    expect(received[1]!.meta.revision).toBe(2)
+    expect(received[1]!.text).toContain('CI passed 1/1')
+    expect(stored.get('cnb-branch-ci')).toMatchObject({ branch: 'main', failures: [], revision: 2 })
+  })
+
+  it('holds the previous failure while other checks still run, so a recovery waits for every check', async () => {
+    const { run, received } = harness()
+    await run([{ name: 'build', state: 'failure' }])
+    expect((await run([{ name: 'build', state: 'failure' }, { name: 'lint', state: 'pending' }])).triggers).toBe(0)
+    // Everything now passes, which is a change from the retained failure.
+    expect((await run([{ name: 'build', state: 'success' }, { name: 'lint', state: 'success' }])).triggers).toBe(1)
+    expect(received[0]!.text).toContain('CI passed 2/2')
   })
 })

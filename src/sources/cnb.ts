@@ -24,6 +24,10 @@ const CnbConfigSchema = z.object({
   observePulls: z.boolean().default(false),
   /** Receive comments that do not mention the agent, on Issues and merge requests alike. */
   observeComments: z.boolean().default(false),
+  /** Receive the default branch's CI: a change in its failing checks arrives as a Trigger. */
+  observeCi: z.boolean().default(false),
+  /** The branch whose CI is read; CNB does not report a repository's default branch, so the operator names it. */
+  ciBranch: z.string().trim().default('main'),
   /** PAT file the worker git credential helper reads to push; empty leaves pushes to the operator's own git setup. */
   tokenFile: z.string().trim().default(''),
   pollSeconds: z.number().int().min(30).max(3600).default(60),
@@ -31,14 +35,17 @@ const CnbConfigSchema = z.object({
 }).strict()
 export type CnbConfig = z.infer<typeof CnbConfigSchema>
 /** The admission row a Trigger belongs to; an older Trigger without a kind is an Issue comment, the first kind there was. */
-const ROW_OF = { issue: 'issue', pull: 'pull', 'issue-comment': 'issue-comment', 'pull-comment': 'pull-comment' } as const
+const ROW_OF = { issue: 'issue', pull: 'pull', 'issue-comment': 'issue-comment', 'pull-comment': 'pull-comment', ci: 'ci' } as const
 type Row = keyof typeof ROW_OF
 function rowOf(meta: Record<string, unknown>): Row {
+  // CI carries no Issue or merge request, so it is recognised by its own flag rather than a kind.
+  if (meta.ci === true) return 'ci'
   const kind = String(meta.kind ?? '')
   return kind in ROW_OF ? ROW_OF[kind as Row] : 'issue-comment'
 }
 /** The switch that decides whether a row's events are received without addressing the agent. */
-const OBSERVED = { issue: 'observeIssues', pull: 'observePulls', 'issue-comment': 'observeComments', 'pull-comment': 'observeComments' } as const
+const OBSERVED = { issue: 'observeIssues', pull: 'observePulls', 'issue-comment': 'observeComments', 'pull-comment': 'observeComments',
+  ci: 'observeCi' } as const
 export const cnbKind: SourceKind<CnbConfig> = {
   kind: SOURCE,
   title: { zh: 'CNB', en: 'CNB' },
@@ -57,6 +64,10 @@ export const cnbKind: SourceKind<CnbConfig> = {
       hint: { zh: '打开后，没有 @ 智能体的新合并请求也会收到，别人开的合并请求上的评论也会读；由策略的接收表决定是否成为候选。', en: 'New merge requests that do not mention the agent are received too, and comments on merge requests someone else opened are read; the Policy table decides whether they become candidates.' } },
     { key: 'observeComments', type: 'switch', label: { zh: '接收仓库里的评论', en: 'Receive comments in the repository' },
       hint: { zh: '打开后，Issue 和合并请求上没有 @ 智能体的评论也会收到，由策略的接收表决定是否成为候选。', en: 'Comments on Issues and merge requests that do not mention the agent are received too, and the Policy table decides whether they become candidates.' } },
+    { key: 'observeCi', type: 'switch', label: { zh: '接收默认分支的 CI', en: 'Receive the default branch\'s CI' },
+      hint: { zh: '打开后，默认分支的 CI 失败和恢复会收到，由策略的接收表决定是否成为候选。CNB 没有 webhook，所以按轮询读分支头的提交状态。', en: 'Failures of the default branch\'s CI, and its recovery, are received, and the Policy table decides whether they become candidates. CNB has no webhook, so the statuses of the branch head are polled.' } },
+    { key: 'ciBranch', type: 'text', advanced: true, pattern: '[A-Za-z0-9._/\\-]+', label: { zh: '默认分支', en: 'Default branch' },
+      hint: { zh: '读哪个分支的 CI。CNB 不回报仓库的默认分支，所以这里要写清楚（通常是 main）。', en: 'The branch whose CI is read. CNB does not report a repository default branch, so name it here; usually main.' } },
     { key: 'tokenFile', type: 'text', advanced: true, label: { zh: 'PAT 文件（worker 推送用）', en: 'PAT file (worker pushes)' },
       hint: { zh: '只含令牌的文件绝对路径。worker 的 git 用它向 cnb.cool 认证，推送就不再依赖操作者的钥匙串；留空则沿用操作者自己的 git 配置。', en: 'Absolute path of a file holding only the token. A worker git uses it for cnb.cool so pushes no longer depend on the operator keychain; empty leaves the operator git setup in charge.' } },
     { key: 'pollSeconds', type: 'number', min: 30, max: 3600, advanced: true, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' },
@@ -107,7 +118,11 @@ export const cnbKind: SourceKind<CnbConfig> = {
         cells: { listedUnaddressed: !!config[OBSERVED[id]], unlistedAddressed: true, unlistedUnaddressed: !!config[OBSERVED[id]] } })
       return [row('issue', { zh: '新 Issue', en: 'New Issues' }), row('pull', { zh: '新合并请求', en: 'New merge requests' }),
         row('issue-comment', { zh: 'Issue 评论', en: 'Issue comments' }),
-        row('pull-comment', { zh: '合并请求评论', en: 'Merge request comments' })]
+        row('pull-comment', { zh: '合并请求评论', en: 'Merge request comments' }),
+        // CI has no sender, so only the cell of a sender off the list who does not address the agent applies.
+        { id: 'ci', label: { zh: '默认分支的 CI', en: 'Default branch CI' },
+          note: config.observeCi ? { zh: '接收', en: 'Received' } : { zh: '不接收', en: 'Not received' },
+          cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: !!config.observeCi } }]
     },
   },
   environment: {

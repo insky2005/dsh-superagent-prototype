@@ -533,6 +533,18 @@ describe('CNB admission', () => {
       .toEqual({ admissible: false, reason: 'no_mention' })
   })
 
+  it('admits the default branch CI through its own row, which needs the switch and the cell', () => {
+    const ci = (): Trigger => ({ id: 'ci', source: 'cnb', threads: [{ source: 'cnb', id: 'ci:main' }],
+      actor: { source: 'cnb', id: '' }, human: false, at: '', text: 'CI failed', meta: { ci: true, branch: 'main' } })
+    // No sender, so only the cell of a sender off the list applies: it defaults to ignore.
+    expect(gate(settingsOf({ observeCi: true }), ci())).toEqual({ admissible: false, reason: 'admission_ignored' })
+    const admitted = gate(settingsOf({ observeCi: true }, { ci: { unlistedUnaddressed: 'inferred' } }), ci())
+    expect(admitted).toMatchObject({ admissible: true, strength: 'inferred',
+      basis: { via: 'admission', cell: 'unlistedUnaddressed', row: 'ci', observation: { mode: 'auto' } } })
+    // Without the switch the Source does not receive the CI at all, whatever the cell says.
+    expect(gate(settingsOf({}, { ci: { unlistedUnaddressed: 'inferred' } }), ci())).toEqual({ admissible: false, reason: 'not_human' })
+  })
+
   it('revalidates an inferred Mandate against the cell that granted it', () => {
     const basis: MandateBasis = { via: 'admission', source: 'cnb', scope: { number: '1', kind: 'issue' }, row: 'issue',
       cell: 'listedUnaddressed', observation: { mode: 'auto' }, rules: [] }

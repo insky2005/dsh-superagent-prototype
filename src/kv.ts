@@ -57,7 +57,9 @@ export const KV = {
    * merge requests opened by the deployment that were still open at the end of that round.
    */
   cnb: { since: record<string>('cnb-since'), cursor: family<string, [issue: string]>('cnb-cursor:'),
-    openPulls: record<string[]>('cnb-open-pulls') },
+    openPulls: record<string[]>('cnb-open-pulls'),
+    /** The branch and failing checks of the last CI read, and how many changes were reported, so a repeat stays quiet. */
+    branchCi: record<{ branch: string; sha?: string; failures: string[]; revision: number }>('cnb-branch-ci') },
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
