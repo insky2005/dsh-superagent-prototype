@@ -5,7 +5,7 @@ import { KV } from '../kv.ts'
 import type { CnbConfig } from './cnb.ts'
 import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, pullCommentTrigger, pullOutcome, pullTrigger, ticketOfBranch,
   type CnbPull, type CnbPullComment } from './cnb-pull.ts'
-import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, realTime, type CnbActivity, type CnbAgent,
+import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, type CnbActivity, type CnbAgent,
   type CnbIssueDetail } from './cnb-trigger.ts'
 import type { SourceContext } from './host.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
@@ -45,7 +45,11 @@ async function readActivities(ctx: SourceContext, config: CnbConfig, issue: CnbI
     const seen = z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '?page_size=10'))
     const id = seen.at(-1)?.id
     if (id) ctx.state.set(cursorKey, id)
-    return deliverFirstSight ? seen.filter(activity => realTime(activity.submitted_at) > since) : []
+    // CNB writes the zero time on 'opened', so that one takes the Issue's own creation as the time it happened.
+    const fresh = (activity: CnbActivity): boolean => activity.type === 'opened'
+      ? (issue.created_at ?? '') > since
+      : (activity.submitted_at ?? '') > since
+    return deliverFirstSight ? seen.filter(fresh) : []
   }
   return z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '/latest/' + known))
 }
