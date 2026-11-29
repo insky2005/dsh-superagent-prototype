@@ -59,5 +59,28 @@ export function pullCommentTrigger(comment: CnbPullComment, pull: CnbPull, agent
     meta: { number: pull.number, kind: 'pull-comment', title: pull.title ?? '', commentId: comment.id },
   }
 }
+/**
+ * Builds the Trigger of a merge request opened by someone else: the text is the title plus the body, and a mention in
+ * the body addresses the agent. A merge request the agent opened is its own work, recognised by the agent branch, so a
+ * single-account deployment needs no name comparison.
+ */
+export function pullTrigger(pull: CnbPull, agent: CnbAgent): Trigger | undefined {
+  if (agentPull(pull)) return undefined
+  const body = pull.body ?? ''
+  const username = pull.author?.username ?? ''
+  return {
+    id: key('cnb-pull', agent.repository, pull.number),
+    source: SOURCE,
+    threads: [cnbPullThread(pull.number)],
+    actor: { source: SOURCE, id: username },
+    human: !pull.author?.is_npc,
+    at: pull.created_at ?? new Date().toISOString(),
+    text: (pull.title ?? '') + '\n\n' + body,
+    ...(mentions(body, agent.agentUsername) ? { addressed: 'mention' as const } : {}),
+    channel: cnbChannel(agent.repository, pull.number, agent.cli, 'pull'),
+    url: cnbPullPage(agent.repository, pull.number),
+    meta: { number: pull.number, kind: 'pull', title: pull.title ?? '' },
+  }
+}
 /** The Issue-shaped view a pull comment Trigger needs downstream (Thread describe, links). */
 export const pullAsIssue = (pull: CnbPull): CnbIssue => ({ number: pull.number, title: pull.title ?? '' })

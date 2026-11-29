@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, issueTrigger, mentions } from '../src/sources/cnb-trigger.ts'
 import { cnbKind } from '../src/sources/cnb.ts'
 import { cnbThreadContext, pollRound } from '../src/sources/cnb-read.ts'
-import { agentPull, cnbPullPage, cnbPullThread, cnbPullThreadId, pullCommentTrigger } from '../src/sources/cnb-pull.ts'
+import { agentPull, cnbPullPage, cnbPullThread, cnbPullThreadId, pullCommentTrigger, pullTrigger } from '../src/sources/cnb-pull.ts'
 
 const agent = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu' }
 const issue = { number: '1', title: 'Welcome' }
@@ -201,6 +201,102 @@ describe('CNB new Issues', () => {
     expect(issue.cells.unlistedAddressed).toBe(true)
     expect(issue.cells.unlistedUnaddressed).toBe(true)
     expect(rows.find(row => row.id === 'issue')!.note).toEqual({ zh: '全部', en: 'All' })
+  })
+})
+
+describe('CNB merge requests', () => {
+  const openedBy = (username: string, extra: Record<string, unknown> = {}) => ({ number: '8', title: '新的README', body: '说明', state: 'open',
+    created_at: '2026-11-28T17:02:00Z', last_acted_at: '2026-11-28T17:02:00Z',
+    author: { username, is_npc: false }, head: { ref: 'refs/heads/feature/readme' }, ...extra })
+
+  it('turns a merge request someone else opened into a Trigger carrying the title and the body', () => {
+    const trigger = pullTrigger(openedBy('someone.else'), agent)!
+    expect(trigger.threads).toEqual([{ source: 'cnb', id: 'pull:8' }])
+    expect(trigger.text).toContain('新的README')
+    expect(trigger.text).toContain('说明')
+    expect(trigger.meta).toMatchObject({ number: '8', kind: 'pull' })
+    expect(trigger.channel?.address).toEqual({ repository: 'group/sub/repo', number: '8', cli: 'cnb-agent', kind: 'pull' })
+    expect(trigger.addressed).toBeUndefined()
+  })
+
+  it('addresses the agent only when the body mentions it', () => {
+    expect(pullTrigger(openedBy('someone.else', { body: '@hongqing.liu(刘洪青) 帮忙看看' }), agent)!.addressed).toBe('mention')
+  })
+
+  it('is silent about the merge requests the agent opened itself', () => {
+    expect(pullTrigger(openedBy('someone.else', { head: { ref: 'refs/heads/agent/readme-title' } }), agent)).toBeUndefined()
+  })
+
+  it('receives merge requests and comments only with their switches on', () => {
+    const config = { ...agent, observeIssues: false, observePulls: false, observeComments: false } as never
+    expect(cnbKind.scope!({ meta: { kind: 'pull' } }, config)).toEqual({ listened: true, observed: false, row: 'pull' })
+    expect(cnbKind.scope!({ meta: { kind: 'pull' } }, { ...config, observePulls: true } as never))
+      .toEqual({ listened: true, observed: true, row: 'pull' })
+    expect(cnbKind.scope!({ meta: { kind: 'issue-comment' } }, config)).toEqual({ listened: true, observed: false, row: 'issue-comment' })
+    expect(cnbKind.scope!({ meta: { kind: 'pull-comment' } }, { ...config, observeComments: true } as never))
+      .toEqual({ listened: true, observed: true, row: 'pull-comment' })
+  })
+
+  it('shows a row for every receiving scope, and configurable cells only where the Source receives', () => {
+    const off = cnbKind.policy!.rows!({})
+    expect(off.map(row => row.id)).toEqual(['issue', 'pull', 'issue-comment', 'pull-comment'])
+    expect(off.every(row => !row.cells.listedUnaddressed && !row.cells.unlistedUnaddressed && row.cells.unlistedAddressed)).toBe(true)
+    const on = cnbKind.policy!.rows!({ observePulls: true, observeComments: true })
+    expect(on.find(row => row.id === 'pull')!.cells).toEqual({ listedUnaddressed: true, unlistedAddressed: true, unlistedUnaddressed: true })
+    expect(on.find(row => row.id === 'pull-comment')!.note).toEqual({ zh: '全部', en: 'All' })
+  })
+
+  it('finds an Issue or a merge request Thread by its number', () => {
+    expect(cnbKind.find!('#7').threads).toEqual(['cnb:issue:7', 'cnb:pull:7'])
+    expect(cnbKind.find!('https://cnb.cool/group/sub/repo/-/pull/7').threads).toEqual(['cnb:issue:7', 'cnb:pull:7'])
+    expect(cnbKind.find!('README').threads).toEqual([])
+  })
+})
+
+describe('CNB new merge requests', () => {
+  const base = { repository: 'group/sub/repo', cli: 'cnb', agentUsername: 'hongqing.liu', observeIssues: false,
+    tokenFile: '', pollSeconds: 60, pageSize: 100 }
+  const pull = { number: '8', title: '新的README', body: '说明', state: 'open', created_at: '2026-11-28T17:02:00Z',
+    last_acted_at: '2026-11-28T17:02:00Z', author: { username: 'someone.else', is_npc: false }, head: { ref: 'refs/heads/feature/readme' } }
+  /** Runs one round over the poll's reads in call order: Issues, then the pull requests and the comments of each. */
+  const round = async (answers: unknown[], received: unknown[], since: string | undefined, config: Record<string, unknown>) => {
+    const stored = new Map<string, string>()
+    if (since !== undefined) stored.set('cnb-since', since)
+    const ctx = {
+      state: { get: (key: string) => stored.get(key), set: (key: string, value: string) => stored.set(key, value) },
+      commands: { run: async () => JSON.stringify(answers.shift() ?? []) },
+      threads: { describe: () => {} },
+      receive: async (trigger: unknown) => { received.push(trigger) },
+      config: () => config,
+      configured: () => true,
+    }
+    return pollRound(ctx as never, config as never, new AbortController().signal)
+  }
+
+  it('delivers a merge request opened since the previous round once the switch is on', async () => {
+    const received: Array<{ meta: Record<string, unknown>; text: string }> = []
+    const done = await round([[], [pull], []], received as unknown[], '2026-11-28T17:01:00Z', { ...base, observePulls: true })
+    expect(done.triggers).toBe(1)
+    expect(received[0]!.meta.kind).toBe('pull')
+    expect(received[0]!.text).toContain('新的README')
+  })
+
+  it('reads no history on a first run and stays off without the switch', async () => {
+    const first: unknown[] = []
+    expect((await round([[], [pull], []], first, undefined, { ...base, observePulls: true })).triggers).toBe(0)
+    expect(first).toHaveLength(0)
+    const off: unknown[] = []
+    expect((await round([[], [pull], []], off, '2026-11-28T17:01:00Z', base)).triggers).toBe(0)
+    expect(off).toHaveLength(0)
+  })
+
+  it('reads the comments of a merge request someone else opened when comments are received', async () => {
+    const received: Array<{ meta: Record<string, unknown>; text: string }> = []
+    const comment = { id: 'c1', body: '这里缩进不对', created_at: '2026-11-28T17:03:00Z', author: { username: 'someone.else', is_npc: false } }
+    const done = await round([[], [pull], [comment]], received as unknown[], '2026-11-28T17:01:00Z', { ...base, observeComments: true })
+    expect(done.triggers).toBe(1)
+    expect(received[0]!.meta.kind).toBe('pull-comment')
+    expect(received[0]!.text).toBe('这里缩进不对')
   })
 })
 

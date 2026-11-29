@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { threadKey } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import type { CnbConfig } from './cnb.ts'
-import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, pullCommentTrigger, type CnbPull, type CnbPullComment } from './cnb-pull.ts'
+import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, pullCommentTrigger, pullTrigger, type CnbPull, type CnbPullComment } from './cnb-pull.ts'
 import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, type CnbActivity, type CnbAgent, type CnbIssueDetail }
   from './cnb-trigger.ts'
 import type { SourceContext } from './host.ts'
@@ -76,7 +76,7 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
     }
     if (highest) ctx.state.set(KV.cnb.cursor(issue.number), highest)
   }
-  const pulls = await pollPulls(ctx, config, agent, since, signal)
+  const pulls = await pollPulls(ctx, config, agent, since, watermark !== undefined, signal)
   triggers += pulls.triggers
   ctx.state.set(KV.cnb.since, started)
   return { issues: issues.length, pulls: pulls.count, triggers }
@@ -136,11 +136,14 @@ export const cnbThreadContext: ThreadContext<CnbConfig> = {
   },
 }
 
-/** Reads the open pull requests the agent opened, newest activity first. */
-async function readPulls(ctx: SourceContext, config: CnbConfig): Promise<CnbPull[]> {
+/**
+ * Reads the open pull requests the agent opened, newest activity first. With `all`, every open pull request is read
+ * instead, because the Source receives the repository's merge requests and comments too.
+ */
+async function readPulls(ctx: SourceContext, config: CnbConfig, all: boolean): Promise<CnbPull[]> {
   const rows = z.array(PullSchema).parse(await cnbRequest(ctx, config.cli, 'GET',
     '/' + config.repository + '/-/pulls?state=open&order_by=-updated_at&page_size=' + String(config.pageSize)))
-  return rows.filter(pull => agentPull(pull))
+  return all ? rows : rows.filter(pull => agentPull(pull))
 }
 /**
  * Comments after this pull's cursor. Unlike Issues, a first sight delivers every comment: Triggers are content-keyed,
@@ -157,9 +160,14 @@ async function readPullComments(ctx: SourceContext, config: CnbConfig, number: s
   if (newest) ctx.state.set(cursorKey, newest)
   return fresh
 }
-/** Delivers the new comments of the pull requests the agent opened and advances their cursors. */
-async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent, since: string, signal: AbortSignal): Promise<{ count: number; triggers: number }> {
-  const pulls = await readPulls(ctx, config)
+/**
+ * Delivers a merge request someone else opened since the previous round, and the new comments of every pull request
+ * read, advancing their cursors. A first run reads no history: without a watermark there is nothing 'since'.
+ */
+async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent, since: string, deliverFirstSight: boolean,
+  signal: AbortSignal): Promise<{ count: number; triggers: number }> {
+  // Someone else's merge request is only read when the Source receives the repository's merge requests or comments.
+  const pulls = await readPulls(ctx, config, config.observePulls || config.observeComments)
   let triggers = 0
   let seen = 0
   for (const pull of pulls) {
@@ -171,6 +179,15 @@ async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent,
     seen += 1
     ctx.threads.describe(threadKey(cnbPullThread(pull.number)), { label: 'MR #' + pull.number + ' ' + (pull.title ?? ''),
       url: cnbPullPage(config.repository, pull.number) })
+    // A merge request opened after the previous round is a request of its own; its ID is content-keyed, so a second
+    // read of the same pull request is dropped by the engine.
+    if (deliverFirstSight && config.observePulls && (pull.created_at ?? '') > since) {
+      const opened = pullTrigger(pull, agent)
+      if (opened) {
+        await ctx.receive(opened)
+        triggers += 1
+      }
+    }
     for (const comment of await readPullComments(ctx, config, pull.number)) {
       const trigger = pullCommentTrigger(comment, pull, agent)
       if (!trigger) continue

@@ -1,9 +1,11 @@
 /** CNB source kind definition and Cordis plugin entry: mentions of the agent in this repository's Issue comments. */
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
+import { threadKey } from '../core/index.ts'
 import { cnbLink, sendCnb } from './cnb-channel.ts'
+import { cnbPullThread } from './cnb-pull.ts'
 import { cnbThreadContext, watchCnb } from './cnb-read.ts'
-import { SOURCE } from './cnb-trigger.ts'
+import { cnbThread, SOURCE } from './cnb-trigger.ts'
 import { sourceContext } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
 
@@ -18,16 +20,29 @@ const CnbConfigSchema = z.object({
   agentUsername: z.string().trim().regex(/^([A-Za-z0-9._-]*)$/, 'username').default(''),
   /** Receive Issues opened without a mention; the Policy's admission table decides whether they become candidates. */
   observeIssues: z.boolean().default(false),
+  /** Receive merge requests opened without a mention, and comments on merge requests the agent did not open. */
+  observePulls: z.boolean().default(false),
+  /** Receive comments that do not mention the agent, on Issues and merge requests alike. */
+  observeComments: z.boolean().default(false),
   /** PAT file the worker git credential helper reads to push; empty leaves pushes to the operator's own git setup. */
   tokenFile: z.string().trim().default(''),
   pollSeconds: z.number().int().min(30).max(3600).default(60),
   pageSize: z.number().int().min(1).max(100).default(100),
 }).strict()
 export type CnbConfig = z.infer<typeof CnbConfigSchema>
+/** The admission row a Trigger belongs to; an older Trigger without a kind is an Issue comment, the first kind there was. */
+const ROW_OF = { issue: 'issue', pull: 'pull', 'issue-comment': 'issue-comment', 'pull-comment': 'pull-comment' } as const
+type Row = keyof typeof ROW_OF
+function rowOf(meta: Record<string, unknown>): Row {
+  const kind = String(meta.kind ?? '')
+  return kind in ROW_OF ? ROW_OF[kind as Row] : 'issue-comment'
+}
+/** The switch that decides whether a row's events are received without addressing the agent. */
+const OBSERVED = { issue: 'observeIssues', pull: 'observePulls', 'issue-comment': 'observeComments', 'pull-comment': 'observeComments' } as const
 export const cnbKind: SourceKind<CnbConfig> = {
   kind: SOURCE,
   title: { zh: 'CNB', en: 'CNB' },
-  description: { zh: '接收这个仓库里 Issue 评论中 @ 智能体的消息，并在原 Issue 里回话。', en: "Receives comments that mention the agent in this repository's Issues, and replies in the same Issue." },
+  description: { zh: '接收这个仓库里 Issue 和合并请求中 @ 智能体的消息，并在原处回话；打开对应的开关后，新 Issue、新合并请求和不 @ 的评论也会收到，由策略的接收表决定是否成为候选。', en: "Receives comments that mention the agent in this repository's Issues and merge requests, and replies in place; with the matching switches on, new Issues, new merge requests and unaddressed comments are received too, and the Policy table decides whether they become candidates." },
   schema: CnbConfigSchema,
   fields: [
     { key: 'repository', type: 'text', pattern: '([A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+', label: { zh: '监听的仓库', en: 'Repository' },
@@ -38,6 +53,10 @@ export const cnbKind: SourceKind<CnbConfig> = {
       hint: { zh: '这个账号在 CNB 上的用户名。评论里写成 @用户名(显示名) 即视为 @ 了智能体。', en: 'The agent account\'s CNB username. A comment naming it as @username(display name) addresses the agent.' } },
     { key: 'observeIssues', type: 'switch', label: { zh: '接收仓库里的新 Issue', en: 'Receive new Issues in the repository' },
       hint: { zh: '打开后，没有 @ 智能体的新 Issue 也会收到，由策略的接收表决定是否成为候选。从打开的时候开始，不读以前的。', en: 'New Issues that do not mention the agent are received too, and the Policy table decides whether they become candidates. Starts when switched on; earlier ones are not read.' } },
+    { key: 'observePulls', type: 'switch', label: { zh: '接收仓库里的新合并请求', en: 'Receive new merge requests in the repository' },
+      hint: { zh: '打开后，没有 @ 智能体的新合并请求也会收到，别人开的合并请求上的评论也会读；由策略的接收表决定是否成为候选。', en: 'New merge requests that do not mention the agent are received too, and comments on merge requests someone else opened are read; the Policy table decides whether they become candidates.' } },
+    { key: 'observeComments', type: 'switch', label: { zh: '接收仓库里的评论', en: 'Receive comments in the repository' },
+      hint: { zh: '打开后，Issue 和合并请求上没有 @ 智能体的评论也会收到，由策略的接收表决定是否成为候选。', en: 'Comments on Issues and merge requests that do not mention the agent are received too, and the Policy table decides whether they become candidates.' } },
     { key: 'tokenFile', type: 'text', advanced: true, label: { zh: 'PAT 文件（worker 推送用）', en: 'PAT file (worker pushes)' },
       hint: { zh: '只含令牌的文件绝对路径。worker 的 git 用它向 cnb.cool 认证，推送就不再依赖操作者的钥匙串；留空则沿用操作者自己的 git 配置。', en: 'Absolute path of a file holding only the token. A worker git uses it for cnb.cool so pushes no longer depend on the operator keychain; empty leaves the operator git setup in charge.' } },
     { key: 'pollSeconds', type: 'number', min: 30, max: 3600, advanced: true, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' },
@@ -46,11 +65,17 @@ export const cnbKind: SourceKind<CnbConfig> = {
       hint: { zh: '每轮读取的 Issue 或活动条数。', en: 'Issues or activities read per page.' } },
   ],
   health: ['cnb'],
-  // One repository, so every Trigger the kind produces belongs to its single receiving scope.
-  // A new Issue is a candidate only when observeIssues is on; otherwise it must address the agent to pass the gate.
-  scope: (input, config) => input.meta.kind === 'issue'
-    ? { listened: true, observed: config.observeIssues, row: 'issue' }
-    : { listened: true, observed: false, row: input.meta.kind === 'pull-comment' ? 'pull-comment' : 'issue-comment' },
+  // One repository, so every Trigger the kind produces belongs to its single receiving scope. A row's switch decides
+  // whether events of that row are received without addressing the agent; otherwise only a mention reaches the gate.
+  scope: (input, config) => {
+    const row = rowOf(input.meta)
+    return { listened: true, observed: config[OBSERVED[row]], row }
+  },
+  // `#7` or the page of an Issue or a merge request names either Thread, because CNB numbers them apart.
+  find: query => {
+    const number = (/^#?(\d+)$/.exec(query.trim()) ?? /cnb\.cool\/.+\/-\/(?:issues|pull)\/(\d+)/.exec(query))?.[1]
+    return { threads: number ? [threadKey(cnbThread(number)), threadKey(cnbPullThread(number))] : [], terms: [] }
+  },
   // Replies go to the Issue the request came from; the address carries the CLI that must run as the agent's account.
   channel: { send: sendCnb, link: cnbLink },
   // Assessments read the Issue body and its comments, so "改上面那个" has something to point at.
@@ -72,20 +97,17 @@ export const cnbKind: SourceKind<CnbConfig> = {
         columns: [{ key: 'id', type: 'text', label: { zh: '用户名', en: 'Username' }, pattern: '[A-Za-z0-9._-]+' },
           { key: 'name', type: 'text', label: { zh: '名字', en: 'Name' }, optional: true }] },
     ],
-    explicit: { zh: '名单内的用户在 Issue 评论里 @ 智能体，是明确的请求，不需要配置。', en: "A user on the list who mentions the agent in an Issue comment makes an explicit request; that needs no setting." },
+    explicit: { zh: '名单内的用户在 Issue 或合并请求里 @ 智能体，是明确的请求，不需要配置。', en: 'A user on the list who mentions the agent in an Issue or a merge request makes an explicit request; that needs no setting.' },
+    // Mirrors GitHub: a row is received on a mention, or for every sender once that row's switch is on. Only a cell the
+    // Source actually receives is configurable; the rest stay unreachable, so the table never promises a message it drops.
     rows: stored => {
       const config = CnbConfigSchema.partial().parse(stored)
-      // Mirrors GitHub: a new Issue is received on a mention, or for every sender once observeIssues is on.
-      const observed = config.observeIssues === true
-      return [
-      { id: 'issue', label: { zh: '新 Issue', en: 'New Issues' },
-        note: observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: 'Mentions only' },
-        cells: { listedUnaddressed: observed, unlistedAddressed: true, unlistedUnaddressed: observed } },
-      { id: 'issue-comment', label: { zh: 'Issue 评论', en: 'Issue comments' }, note: { zh: '仅 @ 智能体', en: 'Mentions only' },
-        cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } },
-      { id: 'pull-comment', label: { zh: '合并请求评论', en: 'Merge request comments' }, note: { zh: '仅 @ 智能体', en: 'Mentions only' },
-        cells: { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false } },
-      ]
+      const note = (observed: boolean | undefined) => observed ? { zh: '全部', en: 'All' } : { zh: '仅 @', en: 'Mentions only' }
+      const row = (id: keyof typeof OBSERVED, label: Localized) => ({ id, label, note: note(config[OBSERVED[id]]),
+        cells: { listedUnaddressed: !!config[OBSERVED[id]], unlistedAddressed: true, unlistedUnaddressed: !!config[OBSERVED[id]] } })
+      return [row('issue', { zh: '新 Issue', en: 'New Issues' }), row('pull', { zh: '新合并请求', en: 'New merge requests' }),
+        row('issue-comment', { zh: 'Issue 评论', en: 'Issue comments' }),
+        row('pull-comment', { zh: '合并请求评论', en: 'Merge request comments' })]
     },
   },
   environment: {
