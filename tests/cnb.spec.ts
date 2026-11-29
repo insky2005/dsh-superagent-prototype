@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, issueTrigger, mentions } from '../src/sources/cnb-trigger.ts'
 import { cnbKind } from '../src/sources/cnb.ts'
-import { cnbThreadContext, pollRound } from '../src/sources/cnb-read.ts'
+import { cnbThreadContext, pollRound, retryDelay } from '../src/sources/cnb-read.ts'
 import { agentPull, cnbPullPage, cnbPullThread, cnbPullThreadId, pullCommentTrigger, pullTrigger } from '../src/sources/cnb-pull.ts'
 import { ciCounts, ciFailures, ciSummary, type CiSnapshot } from '../src/sources/cnb-ci.ts'
 
@@ -505,5 +505,80 @@ describe('CNB default branch CI', () => {
     // Everything now passes, which is a change from the retained failure.
     expect((await run([{ name: 'build', state: 'success' }, { name: 'lint', state: 'success' }])).triggers).toBe(1)
     expect(received[0]!.text).toContain('CI passed 2/2')
+  })
+})
+
+describe('CNB failure isolation', () => {
+  const config = { repository: 'group/sub/repo', cli: 'cnb', agentUsername: 'hongqing.liu', observeIssues: false,
+    observePulls: false, observeComments: false, observeCi: false, ciBranch: 'main', tokenFile: '', pollSeconds: 60, pageSize: 100 }
+  const issue = (number: string, acted = '2026-11-28T18:00:00Z') => ({ number, title: '#' + number, created_at: '2026-11-01T00:00:00Z',
+    last_acted_at: acted })
+  /** A SourceContext stub whose answers may be an Error, which that read then fails with. */
+  const run = async (answers: unknown[], stored = new Map<string, unknown>(), overrides: Record<string, unknown> = {}) => {
+    const current = { ...config, ...overrides }
+    stored.set('cnb-since', stored.get('cnb-since') ?? '2026-11-28T17:00:00Z')
+    const received: unknown[] = []
+    const ctx = {
+      state: { get: (key: string) => stored.get(key), set: (key: string, value: unknown) => stored.set(key, value) },
+      commands: { run: async () => {
+        const next = answers.shift()
+        if (next instanceof Error) throw next
+        return JSON.stringify(next ?? [])
+      } },
+      threads: { describe: () => {} },
+      receive: async (trigger: unknown) => { received.push(trigger) },
+      tickets: { open: () => [], bindThread: () => {}, threadClosed: () => {} },
+      config: () => current,
+      configured: () => true,
+    }
+    const round = await pollRound(ctx as never, current as never, new AbortController().signal)
+    return { round, received, stored }
+  }
+
+  it('delivers the other Issues of a round when one of them cannot be read, and advances the watermark', async () => {
+    const { round, received, stored } = await run([
+      [issue('1'), issue('2')],
+      new Error('activities of #1 are unreadable'),
+      [commented('30', '@hongqing.liu(刘洪青) 改 README', { submitted_at: '2026-11-28T18:00:30Z' })],
+      [],
+      [],
+    ])
+    expect(round.failed).toHaveLength(1)
+    expect(round.failed[0]).toContain('#1')
+    expect(round.triggers).toBe(1)
+    expect(received).toHaveLength(1)
+    // The watermark moved on: a broken record never freezes the whole Source.
+    expect(String(stored.get('cnb-since')) > '2026-11-28T17:00:00Z').toBe(true)
+  })
+
+  it('stops failing the Source over one item after five rounds, and says so instead', async () => {
+    const stored = new Map<string, unknown>()
+    const answers = () => [[issue('1', '2099-01-01T00:00:00Z')], new Error('unreadable'), [], []]
+    for (let round = 1; round <= 4; round += 1) {
+      const done = await run(answers(), stored)
+      expect(done.round.failed).toHaveLength(1)
+      expect(done.round.unreadable).toHaveLength(0)
+    }
+    const done = await run(answers(), stored)
+    expect(done.round.failed).toHaveLength(0)
+    expect(done.round.unreadable[0]).toContain('#1')
+  })
+
+  it('reads further pages while a page is full and its oldest Issue is still new', async () => {
+    const { round } = await run([
+      [issue('1', '2026-11-28T18:05:00Z'), issue('2', '2026-11-28T18:04:00Z')],
+      [issue('3', '2026-11-28T18:03:00Z')],
+    ], new Map([['cnb-since', '2026-11-28T18:00:00Z']]), { pageSize: 2 })
+    expect(round.issues).toBe(3)
+  })
+})
+
+describe('CNB retry delay', () => {
+  it('keeps the interval while polls succeed and backs off while they fail, never past an hour', () => {
+    expect(retryDelay(0, 60)).toBe(60)
+    expect(retryDelay(1, 60)).toBe(120)
+    expect(retryDelay(2, 60)).toBe(240)
+    expect(retryDelay(9, 60)).toBe(960)
+    expect(retryDelay(9, 600)).toBe(3600)
   })
 })

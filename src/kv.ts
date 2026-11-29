@@ -59,7 +59,9 @@ export const KV = {
   cnb: { since: record<string>('cnb-since'), cursor: family<string, [issue: string]>('cnb-cursor:'),
     openPulls: record<string[]>('cnb-open-pulls'),
     /** The branch and failing checks of the last CI read, and how many changes were reported, so a repeat stays quiet. */
-    branchCi: record<{ branch: string; sha?: string; failures: string[]; revision: number }>('cnb-branch-ci') },
+    branchCi: record<{ branch: string; sha?: string; failures: string[]; revision: number }>('cnb-branch-ci'),
+    /** Consecutive failed reads of one item (an Issue, a merge request, the CI), so a permanently broken item stops failing the Source. */
+    itemFailure: family<number, [item: string]>('cnb-item-failure:') },
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },

@@ -21,6 +21,23 @@ export async function cnbRequest(host: Pick<SourceContext, 'commands'>, cli: str
 }
 const IssueSchema = z.looseObject({ number: z.string(), title: z.string().nullish(), last_acted_at: z.string().nullish(), created_at: z.string().nullish() })
 type CnbIssueRow = z.infer<typeof IssueSchema>
+/** How many pages one round reads at most, so a busy repository cannot make a round unbounded. */
+const MAX_PAGES = 10
+/**
+ * Reads pages of a listing until a page is short or its oldest item predates the watermark. Without this, a repository
+ * with more moved items than one page would keep skipping the oldest ones, which never become new again.
+ */
+async function pages<T>(ctx: SourceContext, config: CnbConfig, path: string, size: number,
+  timeOf: (row: T) => string, since: string, schema: z.ZodType<T>): Promise<T[]> {
+  const rows: T[] = []
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    const answer = z.array(schema).parse(await cnbRequest(ctx, config.cli, 'GET', path + '&page=' + String(page)))
+    rows.push(...answer)
+    const oldest = answer.at(-1)
+    if (answer.length < size || !oldest || timeOf(oldest) <= since) break
+  }
+  return rows
+}
 /**
  * Reads the Issues of one state that moved since the last round, most recently active first. A closed Issue still takes
  * comments, so the closed listing is read too rather than trusting the open one alone.
@@ -30,7 +47,7 @@ async function readIssues(ctx: SourceContext, config: CnbConfig, since: string, 
   const begin = state === 'closed'
     ? '&updated_time_begin=' + new Date(Date.parse(since) - 86_400_000).toISOString().slice(0, 10) : ''
   const path = '/' + config.repository + '/-/issues?state=' + state + '&order_by=-last_acted_at&page_size=' + String(config.pageSize) + begin
-  const rows = z.array(IssueSchema).parse(await cnbRequest(ctx, config.cli, 'GET', path))
+  const rows = await pages(ctx, config, path, config.pageSize, at => at.last_acted_at ?? at.created_at ?? '', since, IssueSchema)
   return rows.filter(issue => (issue.last_acted_at ?? issue.created_at ?? '') > since)
 }
 /** Reads what happened on one Issue after its cursor, and establishes that cursor on first sight without replaying history. */
@@ -94,51 +111,112 @@ async function pollBranchCi(ctx: SourceContext, config: CnbConfig, signal: Abort
   ctx.state.set(KV.cnb.branchCi, { branch, sha: snapshot.head, failures: now, revision })
   return triggers
 }
+/** How many consecutive rounds one item may fail before it stops failing the Source and is only noted in the health line. */
+const UNREADABLE_ROUNDS = 5
 /** What one poll round read and produced, for the health line the panel shows. */
-export interface Round { issues: number; pulls: number; triggers: number; ended: number }
+export interface Round {
+  issues: number; pulls: number; triggers: number; ended: number
+  /** Reads that failed this round, such as one Issue's activities; the rest of the round still ran. */
+  failed: string[]
+  /** Items that have failed for UNREADABLE_ROUNDS rounds, so the Source is not held in error by them alone. */
+  unreadable: string[]
+}
+/**
+ * Runs one item's read, recording a failure instead of failing the whole round: another Issue's comment, a merge request,
+ * or the CI must still be delivered, and every cursor that can advance must advance. An item that keeps failing is noted
+ * in the health line instead of holding the Source in error, so one broken record cannot hide the rest.
+ */
+async function isolated<T>(ctx: SourceContext, round: Round, item: string, work: () => Promise<T>): Promise<T | undefined> {
+  const key = KV.cnb.itemFailure(item)
+  try {
+    const value = await work()
+    if (ctx.state.get(key) !== undefined) ctx.state.set(key, undefined)
+    return value
+  } catch (error) {
+    const attempts = (ctx.state.get(key) ?? 0) + 1
+    ctx.state.set(key, attempts)
+    const detail = item + ': ' + String(error)
+    if (attempts >= UNREADABLE_ROUNDS) round.unreadable.push(detail)
+    else round.failed.push(detail)
+    return undefined
+  }
+}
 /** One poll round: deliver each new activity of each moved Issue, then advance the cursors. */
 export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<Round> {
+  const round: Round = { issues: 0, pulls: 0, triggers: 0, ended: 0, failed: [], unreadable: [] }
   const watermark = ctx.state.get(KV.cnb.since)
   const since = watermark ?? new Date(0).toISOString()
   const started = new Date().toISOString()
   const agent: CnbAgent = { repository: config.repository, cli: config.cli, agentUsername: config.agentUsername }
+  // The listings are the round's frame: without one there is nothing to compare against, so its failure ends the round
+  // and leaves the watermark where it was, rather than moving on as if the repository were empty.
   const issues = await readIssues(ctx, config, since, 'open')
-  let triggers = await deliverIssues(ctx, config, issues, since, watermark !== undefined, agent, signal)
-  if (signal.aborted) return { issues: issues.length, pulls: 0, triggers, ended: 0 }
-  const pulls = await pollPulls(ctx, config, agent, since, watermark !== undefined, signal)
-  triggers += pulls.triggers
-  // A closed Issue drops out of the open listing but still takes comments, so the closed ones are read as well.
-  const closed = (await readIssues(ctx, config, since, 'closed')).filter(issue => !issues.some(open => open.number === issue.number))
-  triggers += await deliverIssues(ctx, config, closed, since, watermark !== undefined, agent, signal)
-  if (config.observeCi) triggers += await pollBranchCi(ctx, config, signal)
+  round.issues += issues.length
+  round.triggers += await deliverIssues(ctx, config, issues, since, watermark !== undefined, agent, signal, round)
+  if (!signal.aborted) {
+    const pulls = await pollPulls(ctx, config, agent, since, watermark !== undefined, signal, round)
+    round.pulls = pulls.count
+    round.triggers += pulls.triggers
+    round.ended = pulls.ended
+  }
+  if (!signal.aborted) {
+    // A closed Issue drops out of the open listing but still takes comments, so the closed ones are read as well.
+    const closed = (await readIssues(ctx, config, since, 'closed')).filter(issue => !issues.some(open => open.number === issue.number))
+    round.issues += closed.length
+    round.triggers += await deliverIssues(ctx, config, closed, since, watermark !== undefined, agent, signal, round)
+  }
+  if (config.observeCi && !signal.aborted) {
+    round.triggers += (await isolated(ctx, round, 'CI on ' + config.ciBranch, () => pollBranchCi(ctx, config, signal))) ?? 0
+  }
   ctx.state.set(KV.cnb.since, started)
-  return { issues: issues.length + closed.length, pulls: pulls.count, triggers, ended: pulls.ended }
+  return round
 }
 /** Delivers the new activities of each moved Issue, advancing its cursor, and returns how many Triggers it produced. */
 async function deliverIssues(ctx: SourceContext, config: CnbConfig, issues: readonly CnbIssueRow[], since: string,
-  deliverFirstSight: boolean, agent: CnbAgent, signal: AbortSignal): Promise<number> {
+  deliverFirstSight: boolean, agent: CnbAgent, signal: AbortSignal, round: Round): Promise<number> {
   let triggers = 0
   for (const issue of issues) {
     if (signal.aborted) return triggers
-    ctx.threads.describe(threadKey(cnbThread(issue.number)), { label: '#' + issue.number + ' ' + (issue.title ?? ''),
-      url: cnbPage(config.repository, issue.number) })
-    const activities = await readActivities(ctx, config, issue, since, deliverFirstSight)
-    let highest = ''
-    let detail: CnbIssueDetail | undefined
-    for (const activity of activities) {
-      if (activity.id > highest) highest = activity.id
-      // 'opened' carries no title or body, so read the Issue itself the first time this round needs it.
-      if (activity.type === 'opened') detail ??= await readIssueDetail(ctx, config, issue.number)
-      const trigger = activity.type === 'opened'
-        ? issueTrigger(activity, detail!, agent)
-        : activityTrigger(activity, { number: issue.number, title: issue.title ?? '' }, agent)
-      if (!trigger) continue
-      await ctx.receive(trigger)
-      triggers += 1
-    }
-    if (highest) ctx.state.set(KV.cnb.cursor(issue.number), highest)
+    triggers += (await isolated(ctx, round, '#' + issue.number, async () => {
+      ctx.threads.describe(threadKey(cnbThread(issue.number)), { label: '#' + issue.number + ' ' + (issue.title ?? ''),
+        url: cnbPage(config.repository, issue.number) })
+      const activities = await readActivities(ctx, config, issue, since, deliverFirstSight)
+      let highest = ''
+      let count = 0
+      let detail: CnbIssueDetail | undefined
+      for (const activity of activities) {
+        if (activity.id > highest) highest = activity.id
+        // 'opened' carries no title or body, so read the Issue itself the first time this round needs it.
+        if (activity.type === 'opened') detail ??= await readIssueDetail(ctx, config, issue.number)
+        const trigger = activity.type === 'opened'
+          ? issueTrigger(activity, detail!, agent)
+          : activityTrigger(activity, { number: issue.number, title: issue.title ?? '' }, agent)
+        if (!trigger) continue
+        await ctx.receive(trigger)
+        count += 1
+      }
+      // The cursor moves only past what this round delivered, so a failed read is retried instead of skipped.
+      if (highest) ctx.state.set(KV.cnb.cursor(issue.number), highest)
+      return count
+    })) ?? 0
   }
   return triggers
+}
+/**
+ * How long to wait before the next poll: the configured interval, doubling per consecutive failed round so a Source that
+ * cannot read backs off instead of hammering CNB, and never longer than an hour.
+ */
+export function retryDelay(failures: number, seconds: number): number {
+  return failures ? Math.min(seconds * 2 ** Math.min(failures, 4), 3600) : seconds
+}
+/** The health line: what the round read, plus anything it could not read. */
+function roundDetail(round: Round, config: CnbConfig): string {
+  const ended = round.ended ? ', ' + round.ended + ' ended' : ''
+  const failed = round.failed.length ? '; ' + round.failed.length + ' read failure(s): ' + round.failed.slice(0, 3).join('; ') : ''
+  const stuck = round.unreadable.length ? '; ' + round.unreadable.length + ' item(s) unreadable for ' + UNREADABLE_ROUNDS
+    + ' rounds: ' + round.unreadable.slice(0, 2).join('; ') : ''
+  return 'reads ' + config.repository + ' every ' + config.pollSeconds + 's; ' + round.issues + ' issue(s), ' + round.pulls
+    + ' pull(s), ' + round.triggers + ' trigger(s)' + ended + failed + stuck
 }
 /** Polls the Source until aborted; reports readiness, waiting for settings, or consecutive failures as source health. */
 export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise<void> {
@@ -152,15 +230,16 @@ export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise
       try {
         const round = await pollRound(ctx, config, signal)
         failures = 0
-        ctx.report('cnb', { state: 'ready',
-          detail: 'reads ' + config.repository + ' every ' + config.pollSeconds + 's; ' + round.issues + ' issue(s), ' + round.pulls + ' pull(s), '
-            + round.triggers + ' trigger(s)' + (round.ended ? ', ' + round.ended + ' ended' : ''), at })
+        // A read that failed inside the round leaves the Source in error while the rest keeps working.
+        ctx.report('cnb', { state: round.failed.length ? 'error' : 'ready', detail: roundDetail(round, config), at })
       } catch (error) {
         failures += 1
-        ctx.report('cnb', { state: failures >= 2 ? 'error' : 'starting', detail: failures + ' failed polls; last: ' + String(error), at })
+        const threshold = config.failuresBeforeError
+        ctx.report('cnb', { state: failures >= threshold ? 'error' : 'starting',
+          detail: failures + ' failed poll(s); last: ' + String(error), at })
       }
     }
-    await pause((config ? config.pollSeconds : 60) * 1000, signal)
+    await pause(retryDelay(failures, config ? config.pollSeconds : 60) * 1000, signal)
   }
 }
 
@@ -200,9 +279,11 @@ export const cnbThreadContext: ThreadContext<CnbConfig> = {
  * Reads the open pull requests the agent opened, newest activity first. With `all`, every open pull request is read
  * instead, because the Source receives the repository's merge requests and comments too.
  */
-async function readPulls(ctx: SourceContext, config: CnbConfig, all: boolean): Promise<CnbPull[]> {
-  const rows = z.array(PullSchema).parse(await cnbRequest(ctx, config.cli, 'GET',
-    '/' + config.repository + '/-/pulls?state=open&order_by=-updated_at&page_size=' + String(config.pageSize)))
+async function readPulls(ctx: SourceContext, config: CnbConfig, all: boolean, since: string): Promise<CnbPull[]> {
+  // No watermark on a first run: read one page, which is what a review of this deployment's own work needs.
+  const rows = await pages(ctx, config, '/' + config.repository + '/-/pulls?state=open&order_by=-updated_at&page_size='
+    + String(config.pageSize), config.pageSize, (pull: CnbPull) => pull.last_acted_at ?? pull.created_at ?? '',
+  since === '' ? '' : since, PullSchema)
   return all ? rows : rows.filter(pull => agentPull(pull))
 }
 /**
@@ -250,14 +331,16 @@ function bindPulls(ctx: SourceContext, pulls: readonly CnbPull[]): void {
  * itself, rather than watching it disappear, tells a merge from a close and supplies the time it happened.
  */
 async function closePulls(ctx: SourceContext, config: CnbConfig, open: readonly CnbPull[],
-  signal: AbortSignal): Promise<{ ended: number; kept: string[] }> {
+  signal: AbortSignal, round: Round): Promise<{ ended: number; kept: string[] }> {
   const known = ctx.state.get(KV.cnb.openPulls) ?? []
   const kept: string[] = []
   let ended = 0
   for (const number of known) {
     if (signal.aborted) return { ended, kept }
     if (open.some(pull => pull.number === number)) continue
-    const outcome = pullOutcome(await readPullDetail(ctx, config, number))
+    // A merge request that cannot be read stays known: its end is reported once it can be, not forgotten.
+    const outcome = await isolated(ctx, round, 'MR #' + number, async () => pullOutcome(await readPullDetail(ctx, config, number)))
+    if (outcome === undefined) { kept.push(number); continue }
     // A request that is still open was reopened, or missed by the list; it stays known and nothing ends.
     if (!outcome) { kept.push(number); continue }
     ctx.tickets.threadClosed(cnbPullThread(number), outcome.outcome, outcome.at)
@@ -270,9 +353,13 @@ async function closePulls(ctx: SourceContext, config: CnbConfig, open: readonly 
  * read, advancing their cursors. A first run reads no history: without a watermark there is nothing 'since'.
  */
 async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent, since: string, deliverFirstSight: boolean,
-  signal: AbortSignal): Promise<{ count: number; triggers: number; ended: number }> {
+  signal: AbortSignal, round: Round): Promise<{ count: number; triggers: number; ended: number }> {
   // Someone else's merge request is only read when the Source receives the repository's merge requests or comments.
-  const pulls = await readPulls(ctx, config, config.observePulls || config.observeComments)
+  // A listing that cannot be read ends this step untouched: the open-pull record must not be rewritten as if it were empty.
+  const listed = await isolated(ctx, round, 'merge requests', async () =>
+    readPulls(ctx, config, config.observePulls || config.observeComments, deliverFirstSight ? since : ''))
+  if (listed === undefined) return { count: 0, triggers: 0, ended: 0 }
+  const pulls = listed
   let triggers = 0
   let seen = 0
   for (const pull of pulls) {
@@ -293,17 +380,22 @@ async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent,
         triggers += 1
       }
     }
-    for (const comment of await readPullComments(ctx, config, pull.number)) {
-      const trigger = pullCommentTrigger(comment, pull, agent)
-      if (!trigger) continue
-      await ctx.receive(trigger)
-      triggers += 1
-    }
+    // One unreadable merge request does not hide the others' review comments.
+    triggers += (await isolated(ctx, round, 'MR #' + pull.number, async () => {
+      let count = 0
+      for (const comment of await readPullComments(ctx, config, pull.number)) {
+        const trigger = pullCommentTrigger(comment, pull, agent)
+        if (!trigger) continue
+        await ctx.receive(trigger)
+        count += 1
+      }
+      return count
+    })) ?? 0
   }
   // Only the branches this deployment opened are tracked, so flipping a switch never reports someone else's request.
   const own = pulls.filter(pull => agentPull(pull))
   bindPulls(ctx, own)
-  const closing = await closePulls(ctx, config, own, signal)
+  const closing = await closePulls(ctx, config, own, signal, round)
   // A round cut short by a stop forgets nothing: the next one reads the same requests again.
   if (signal.aborted) return { count: seen, triggers, ended: closing.ended }
   ctx.state.set(KV.cnb.openPulls, [...new Set([...own.map(pull => pull.number), ...closing.kept])])

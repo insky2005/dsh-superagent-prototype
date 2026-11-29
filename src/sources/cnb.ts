@@ -31,6 +31,8 @@ const CnbConfigSchema = z.object({
   /** PAT file the worker git credential helper reads to push; empty leaves pushes to the operator's own git setup. */
   tokenFile: z.string().trim().default(''),
   pollSeconds: z.number().int().min(30).max(3600).default(60),
+  /** Consecutive failed polls before the Source reports an error; a single interruption is retried quietly. */
+  failuresBeforeError: z.number().int().min(1).max(20).default(3),
   pageSize: z.number().int().min(1).max(100).default(100),
 }).strict()
 export type CnbConfig = z.infer<typeof CnbConfigSchema>
@@ -71,7 +73,9 @@ export const cnbKind: SourceKind<CnbConfig> = {
     { key: 'tokenFile', type: 'text', advanced: true, label: { zh: 'PAT 文件（worker 推送用）', en: 'PAT file (worker pushes)' },
       hint: { zh: '只含令牌的文件绝对路径。worker 的 git 用它向 cnb.cool 认证，推送就不再依赖操作者的钥匙串；留空则沿用操作者自己的 git 配置。', en: 'Absolute path of a file holding only the token. A worker git uses it for cnb.cool so pushes no longer depend on the operator keychain; empty leaves the operator git setup in charge.' } },
     { key: 'pollSeconds', type: 'number', min: 30, max: 3600, advanced: true, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' },
-      hint: { zh: 'CNB 没有 webhook，所以按这个间隔轮询 Issue 的活动流。', en: 'CNB has no webhook, so Issue activity is polled at this interval.' } },
+      hint: { zh: 'CNB 没有 webhook，所以按这个间隔轮询。连续失败时会自动退避，最长 1 小时。', en: 'CNB has no webhook, so it is polled at this interval. Consecutive failures back off, up to an hour.' } },
+    { key: 'failuresBeforeError', type: 'number', min: 1, max: 20, advanced: true, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' },
+      hint: { zh: '单次网络中断会在下一次轮询时重试，不必报告。单个 Issue 读失败不会拖住整轮，见健康信息。', en: 'A single interruption is retried on the next poll and need not be reported. One unreadable Issue never holds a whole round back; its health says so.' } },
     { key: 'pageSize', type: 'number', min: 1, max: 100, advanced: true, label: { zh: '每页数量', en: 'Items per page' },
       hint: { zh: '每轮读取的 Issue 或活动条数。', en: 'Issues or activities read per page.' } },
   ],
