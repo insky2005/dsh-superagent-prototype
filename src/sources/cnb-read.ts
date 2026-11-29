@@ -5,8 +5,8 @@ import { KV } from '../kv.ts'
 import type { CnbConfig } from './cnb.ts'
 import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, pullCommentTrigger, pullOutcome, pullTrigger, ticketOfBranch,
   type CnbPull, type CnbPullComment } from './cnb-pull.ts'
-import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, type CnbActivity, type CnbAgent, type CnbIssueDetail }
-  from './cnb-trigger.ts'
+import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, realTime, type CnbActivity, type CnbAgent,
+  type CnbIssueDetail } from './cnb-trigger.ts'
 import type { SourceContext } from './host.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 import { pause } from './poll.ts'
@@ -20,9 +20,15 @@ export async function cnbRequest(host: Pick<SourceContext, 'commands'>, cli: str
 }
 const IssueSchema = z.looseObject({ number: z.string(), title: z.string().nullish(), last_acted_at: z.string().nullish(), created_at: z.string().nullish() })
 type CnbIssueRow = z.infer<typeof IssueSchema>
-/** Reads the open Issues that moved since the last round, most recently active first. */
-async function readIssues(ctx: SourceContext, config: CnbConfig, since: string): Promise<CnbIssueRow[]> {
-  const path = '/' + config.repository + '/-/issues?state=open&order_by=-last_acted_at&page_size=' + String(config.pageSize)
+/**
+ * Reads the Issues of one state that moved since the last round, most recently active first. A closed Issue still takes
+ * comments, so the closed listing is read too rather than trusting the open one alone.
+ */
+async function readIssues(ctx: SourceContext, config: CnbConfig, since: string, state: 'open' | 'closed'): Promise<CnbIssueRow[]> {
+  // `updated_time_begin` takes a date, so a closed read starts a day before the watermark and the exact time decides below.
+  const begin = state === 'closed'
+    ? '&updated_time_begin=' + new Date(Date.parse(since) - 86_400_000).toISOString().slice(0, 10) : ''
+  const path = '/' + config.repository + '/-/issues?state=' + state + '&order_by=-last_acted_at&page_size=' + String(config.pageSize) + begin
   const rows = z.array(IssueSchema).parse(await cnbRequest(ctx, config.cli, 'GET', path))
   return rows.filter(issue => (issue.last_acted_at ?? issue.created_at ?? '') > since)
 }
@@ -33,14 +39,13 @@ async function readActivities(ctx: SourceContext, config: CnbConfig, issue: CnbI
   const base = '/' + config.repository + '/-/issues/' + issue.number + '/activities'
   const known = ctx.state.get(cursorKey)
   if (known === undefined) {
-    // First sight takes the newest activity as the baseline, so a fresh install never answers an old conversation.
+    // First sight takes the newest activity as the baseline, so a fresh install never answers a conversation it never saw.
+    // Anything that happened after the previous round is new work all the same — a new Issue's 'opened', or a comment on
+    // an Issue first seen late — so each activity's own time decides. A first run (no watermark yet) stays a baseline.
     const seen = z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '?page_size=10'))
     const id = seen.at(-1)?.id
     if (id) ctx.state.set(cursorKey, id)
-    // An Issue created after this source's watermark was never seen, so its own 'opened' activity is the request:
-    // hand the read back instead of dropping it with the baseline. A first run (no watermark yet) stays a baseline, and
-    // an older Issue's history is never replayed.
-    return deliverFirstSight && (issue.created_at ?? '') > since ? seen : []
+    return deliverFirstSight ? seen.filter(activity => realTime(activity.submitted_at) > since) : []
   }
   return z.array(ActivitySchema).parse(await cnbRequest(ctx, config.cli, 'GET', base + '/latest/' + known))
 }
@@ -58,13 +63,26 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
   const since = watermark ?? new Date(0).toISOString()
   const started = new Date().toISOString()
   const agent: CnbAgent = { repository: config.repository, cli: config.cli, agentUsername: config.agentUsername }
-  const issues = await readIssues(ctx, config, since)
+  const issues = await readIssues(ctx, config, since, 'open')
+  let triggers = await deliverIssues(ctx, config, issues, since, watermark !== undefined, agent, signal)
+  if (signal.aborted) return { issues: issues.length, pulls: 0, triggers, ended: 0 }
+  const pulls = await pollPulls(ctx, config, agent, since, watermark !== undefined, signal)
+  triggers += pulls.triggers
+  // A closed Issue drops out of the open listing but still takes comments, so the closed ones are read as well.
+  const closed = (await readIssues(ctx, config, since, 'closed')).filter(issue => !issues.some(open => open.number === issue.number))
+  triggers += await deliverIssues(ctx, config, closed, since, watermark !== undefined, agent, signal)
+  ctx.state.set(KV.cnb.since, started)
+  return { issues: issues.length + closed.length, pulls: pulls.count, triggers, ended: pulls.ended }
+}
+/** Delivers the new activities of each moved Issue, advancing its cursor, and returns how many Triggers it produced. */
+async function deliverIssues(ctx: SourceContext, config: CnbConfig, issues: readonly CnbIssueRow[], since: string,
+  deliverFirstSight: boolean, agent: CnbAgent, signal: AbortSignal): Promise<number> {
   let triggers = 0
   for (const issue of issues) {
-    if (signal.aborted) return { issues: issues.length, pulls: 0, triggers, ended: 0 }
+    if (signal.aborted) return triggers
     ctx.threads.describe(threadKey(cnbThread(issue.number)), { label: '#' + issue.number + ' ' + (issue.title ?? ''),
       url: cnbPage(config.repository, issue.number) })
-    const activities = await readActivities(ctx, config, issue, since, watermark !== undefined)
+    const activities = await readActivities(ctx, config, issue, since, deliverFirstSight)
     let highest = ''
     let detail: CnbIssueDetail | undefined
     for (const activity of activities) {
@@ -80,10 +98,7 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
     }
     if (highest) ctx.state.set(KV.cnb.cursor(issue.number), highest)
   }
-  const pulls = await pollPulls(ctx, config, agent, since, watermark !== undefined, signal)
-  triggers += pulls.triggers
-  ctx.state.set(KV.cnb.since, started)
-  return { issues: issues.length, pulls: pulls.count, triggers, ended: pulls.ended }
+  return triggers
 }
 /** Polls the Source until aborted; reports readiness, waiting for settings, or consecutive failures as source health. */
 export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise<void> {

@@ -335,11 +335,38 @@ describe('CNB first sight of an Issue', () => {
     expect(received[0]!.addressed).toBe('mention')
   })
 
-  it('drops an older Issue whose cursor is first seen', async () => {
+  it('delivers the new comment on an Issue that was closed, which the open listing no longer returns', async () => {
+    const received: Array<{ meta: Record<string, unknown>; text: string; addressed?: string }> = []
+    const ctx = context([
+      [],
+      [],
+      [{ number: '5', title: '关掉的', created_at: '2026-11-20T00:00:00Z', last_acted_at: '2026-11-28T16:30:00Z' }],
+      [{ ...commented('21', '@hongqing.liu(刘洪青) 已经关了还问一句'), submitted_at: '2026-11-28T16:30:00Z' }],
+    ], received as unknown[], '2026-11-28T16:24:00Z')
+    const round = await pollRound(ctx as never, config as never, new AbortController().signal)
+    expect(round.triggers).toBe(1)
+    expect(received[0]!.meta).toMatchObject({ number: '5', kind: 'issue-comment' })
+    expect(received[0]!.addressed).toBe('mention')
+  })
+
+  it('delivers a comment that arrived after the watermark on an Issue first seen with an old history', async () => {
+    const received: Array<{ text: string }> = []
+    const ctx = context([
+      [{ number: '4', title: '老 issue', created_at: '2026-11-01T00:00:00Z', last_acted_at: '2026-11-28T16:25:00Z' }],
+      [{ ...commented('22', '刚刚又说了一句'), submitted_at: '2026-11-28T16:25:00Z' }],
+      [],
+      [],
+    ], received as unknown[], '2026-11-28T16:24:00Z')
+    const round = await pollRound(ctx as never, config as never, new AbortController().signal)
+    expect(round.triggers).toBe(1)
+    expect(received[0]!.text).toBe('刚刚又说了一句')
+  })
+
+  it('drops an older Issue whose cursor is first seen, because nothing on it happened since the watermark', async () => {
     const received: unknown[] = []
     const ctx = context([
       [{ number: '4', title: '老 issue', created_at: '2026-11-01T00:00:00Z', last_acted_at: '2026-11-28T16:25:00Z' }],
-      [{ ...openedActivity, id: '10' }],
+      [{ ...openedActivity, id: '10', submitted_at: '2026-11-01T00:00:00Z' }],
       [],
     ], received, '2026-11-28T16:24:00Z')
     const round = await pollRound(ctx as never, config as never, new AbortController().signal)
@@ -399,10 +426,10 @@ describe('CNB merge request lifecycle', () => {
 
   it('ends a merge request closed without merging as closed, and never twice', async () => {
     const shut = own({ state: 'closed', closed_at: '2026-11-28T18:12:00Z' })
-    const { closed } = await round([[], [], shut], ['9'])
+    const { closed } = await round([[], [], shut, []], ['9'])
     expect(closed).toEqual([{ thread: { source: 'cnb', id: 'pull:9' }, outcome: 'closed', at: '2026-11-28T18:12:00Z' }])
     // Nothing was open before this round, so the same read reports nothing.
-    const again = await round([[], [], shut])
+    const again = await round([[], [], []])
     expect(again.closed).toEqual([])
   })
 

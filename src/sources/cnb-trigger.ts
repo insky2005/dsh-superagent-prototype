@@ -34,7 +34,7 @@ const CommentPayload = z.looseObject({ comment_id: z.string().nullish(), body: z
 export interface CnbIssue { number: string; title?: string }
 export interface CnbAgent { repository: string; cli: string; agentUsername: string }
 /** CNB writes a zero time on some activities, which sorts before every real timestamp. */
-const realTime = (value: string | null | undefined): string =>
+export const realTime = (value: string | null | undefined): string =>
   value && value > '1970' ? value : new Date().toISOString()
 /**
  * Builds the Trigger of one "commented" activity. Other activity types (opened, closed, labels) are not mapped yet and
