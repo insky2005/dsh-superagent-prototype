@@ -3,7 +3,8 @@ import { z } from 'zod'
 import { threadKey } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import type { CnbConfig } from './cnb.ts'
-import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, pullCommentTrigger, pullTrigger, type CnbPull, type CnbPullComment } from './cnb-pull.ts'
+import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, pullCommentTrigger, pullOutcome, pullTrigger, ticketOfBranch,
+  type CnbPull, type CnbPullComment } from './cnb-pull.ts'
 import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, type CnbActivity, type CnbAgent, type CnbIssueDetail }
   from './cnb-trigger.ts'
 import type { SourceContext } from './host.ts'
@@ -11,6 +12,7 @@ import type { ContextMessage, ThreadContext } from './kind.ts'
 import { pause } from './poll.ts'
 
 /** Runs one CLI call of the form "cli METHOD path [json body]" and parses its JSON answer. */
+
 export async function cnbRequest(host: Pick<SourceContext, 'commands'>, cli: string, method: string, path: string, body?: unknown): Promise<unknown> {
   const serialized = body === undefined ? undefined : JSON.stringify(body)
   const args = serialized === undefined ? [method, path] : [method, path, serialized]
@@ -48,8 +50,10 @@ async function readIssueDetail(ctx: SourceContext, config: CnbConfig, number: st
     '/' + config.repository + '/-/issues/' + number))
   return { number: issue.number, title: issue.title ?? '', body: issue.body ?? '', created_at: issue.created_at ?? undefined }
 }
+/** What one poll round read and produced, for the health line the panel shows. */
+export interface Round { issues: number; pulls: number; triggers: number; ended: number }
 /** One poll round: deliver each new activity of each moved Issue, then advance the cursors. */
-export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<{ issues: number; pulls: number; triggers: number }> {
+export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: AbortSignal): Promise<Round> {
   const watermark = ctx.state.get(KV.cnb.since)
   const since = watermark ?? new Date(0).toISOString()
   const started = new Date().toISOString()
@@ -57,7 +61,7 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
   const issues = await readIssues(ctx, config, since)
   let triggers = 0
   for (const issue of issues) {
-    if (signal.aborted) return { issues: issues.length, pulls: 0, triggers }
+    if (signal.aborted) return { issues: issues.length, pulls: 0, triggers, ended: 0 }
     ctx.threads.describe(threadKey(cnbThread(issue.number)), { label: '#' + issue.number + ' ' + (issue.title ?? ''),
       url: cnbPage(config.repository, issue.number) })
     const activities = await readActivities(ctx, config, issue, since, watermark !== undefined)
@@ -79,7 +83,7 @@ export async function pollRound(ctx: SourceContext, config: CnbConfig, signal: A
   const pulls = await pollPulls(ctx, config, agent, since, watermark !== undefined, signal)
   triggers += pulls.triggers
   ctx.state.set(KV.cnb.since, started)
-  return { issues: issues.length, pulls: pulls.count, triggers }
+  return { issues: issues.length, pulls: pulls.count, triggers, ended: pulls.ended }
 }
 /** Polls the Source until aborted; reports readiness, waiting for settings, or consecutive failures as source health. */
 export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise<void> {
@@ -94,7 +98,8 @@ export async function watchCnb(ctx: SourceContext, signal: AbortSignal): Promise
         const round = await pollRound(ctx, config, signal)
         failures = 0
         ctx.report('cnb', { state: 'ready',
-          detail: 'reads ' + config.repository + ' every ' + config.pollSeconds + 's; ' + round.issues + ' issue(s), ' + round.pulls + ' pull(s), ' + round.triggers + ' trigger(s)', at })
+          detail: 'reads ' + config.repository + ' every ' + config.pollSeconds + 's; ' + round.issues + ' issue(s), ' + round.pulls + ' pull(s), '
+            + round.triggers + ' trigger(s)' + (round.ended ? ', ' + round.ended + ' ended' : ''), at })
       } catch (error) {
         failures += 1
         ctx.report('cnb', { state: failures >= 2 ? 'error' : 'starting', detail: failures + ' failed polls; last: ' + String(error), at })
@@ -160,18 +165,63 @@ async function readPullComments(ctx: SourceContext, config: CnbConfig, number: s
   if (newest) ctx.state.set(cursorKey, newest)
   return fresh
 }
+/** Reads one merge request: the list only returns open ones, so its end needs this read. */
+async function readPullDetail(ctx: SourceContext, config: CnbConfig, number: string): Promise<CnbPull> {
+  return PullSchema.parse(await cnbRequest(ctx, config.cli, 'GET', '/' + config.repository + '/-/pulls/' + number))
+}
+/**
+ * Binds a merge request the deployment opened to the one open ticket whose name its branch carries, so the merge or
+ * close of that request — not a report — ends the ticket, as it does on GitHub.
+ */
+function bindPulls(ctx: SourceContext, pulls: readonly CnbPull[]): void {
+  const open = ctx.tickets.open()
+  for (const pull of pulls) {
+    const name = ticketOfBranch(pull.head?.ref)
+    if (!name) continue
+    const candidates = open.filter(ticket => ticket.execution?.name === name)
+    if (candidates.length !== 1) continue
+    const [ticket] = candidates
+    const thread = threadKey(cnbPullThread(pull.number))
+    const follows = ticket!.follows ?? []
+    // A ticket that already follows another open merge request keeps it; only an absent or closed follow is bound.
+    if (follows.some(item => !item.closed && item.thread !== thread)) continue
+    const follow = follows.find(item => item.thread === thread)
+    if (follow && !follow.closed) continue
+    ctx.tickets.bindThread(ticket!.id, cnbPullThread(pull.number), true)
+  }
+}
+/**
+ * Reports the merge or close of each merge request the deployment had open in the previous round. Reading the request
+ * itself, rather than watching it disappear, tells a merge from a close and supplies the time it happened.
+ */
+async function closePulls(ctx: SourceContext, config: CnbConfig, open: readonly CnbPull[],
+  signal: AbortSignal): Promise<{ ended: number; kept: string[] }> {
+  const known = ctx.state.get(KV.cnb.openPulls) ?? []
+  const kept: string[] = []
+  let ended = 0
+  for (const number of known) {
+    if (signal.aborted) return { ended, kept }
+    if (open.some(pull => pull.number === number)) continue
+    const outcome = pullOutcome(await readPullDetail(ctx, config, number))
+    // A request that is still open was reopened, or missed by the list; it stays known and nothing ends.
+    if (!outcome) { kept.push(number); continue }
+    ctx.tickets.threadClosed(cnbPullThread(number), outcome.outcome, outcome.at)
+    ended += 1
+  }
+  return { ended, kept }
+}
 /**
  * Delivers a merge request someone else opened since the previous round, and the new comments of every pull request
  * read, advancing their cursors. A first run reads no history: without a watermark there is nothing 'since'.
  */
 async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent, since: string, deliverFirstSight: boolean,
-  signal: AbortSignal): Promise<{ count: number; triggers: number }> {
+  signal: AbortSignal): Promise<{ count: number; triggers: number; ended: number }> {
   // Someone else's merge request is only read when the Source receives the repository's merge requests or comments.
   const pulls = await readPulls(ctx, config, config.observePulls || config.observeComments)
   let triggers = 0
   let seen = 0
   for (const pull of pulls) {
-    if (signal.aborted) return { count: seen, triggers }
+    if (signal.aborted) return { count: seen, triggers, ended: 0 }
     // This pull's own cursor decides whether it moved: a comment that arrived before the previous round must still
     // be delivered, which a global watermark would have dropped.
     const cursor = ctx.state.get(KV.cnb.cursor('pull:' + pull.number))
@@ -195,5 +245,12 @@ async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent,
       triggers += 1
     }
   }
-  return { count: seen, triggers }
+  // Only the branches this deployment opened are tracked, so flipping a switch never reports someone else's request.
+  const own = pulls.filter(pull => agentPull(pull))
+  bindPulls(ctx, own)
+  const closing = await closePulls(ctx, config, own, signal)
+  // A round cut short by a stop forgets nothing: the next one reads the same requests again.
+  if (signal.aborted) return { count: seen, triggers, ended: closing.ended }
+  ctx.state.set(KV.cnb.openPulls, [...new Set([...own.map(pull => pull.number), ...closing.kept])])
+  return { count: seen, triggers, ended: closing.ended }
 }

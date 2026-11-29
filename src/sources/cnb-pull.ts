@@ -18,6 +18,11 @@ export const PullSchema = z.looseObject({
   author: z.looseObject({ username: z.string(), is_npc: z.boolean().nullish() }).nullish(),
   head: z.looseObject({ ref: z.string() }).nullish(),
   base: z.looseObject({ ref: z.string() }).nullish(),
+  /** CNB answers `is_merged` and, for a merge, the time it happened; a closed request keeps only `closed_at`. */
+  is_merged: z.boolean().nullish(),
+  merged_at: z.string().nullish(),
+  closed_at: z.string().nullish(),
+  updated_at: z.string().nullish(),
 })
 export type CnbPull = z.infer<typeof PullSchema>
 export const PullCommentSchema = z.looseObject({
@@ -27,13 +32,28 @@ export const PullCommentSchema = z.looseObject({
 export type CnbPullComment = z.infer<typeof PullCommentSchema>
 /** The branch a ticket's work lives on; the plugin names it agent/<ticket>. */
 export const AGENT_BRANCH = 'agent/'
+/** The bare branch name: CNB answers the fully qualified ref in some responses and the bare form in others. */
+const bare = (raw: string | null | undefined): string => {
+  const ref = raw ?? ''
+  return ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref
+}
+/** The ticket name an agent branch carries, or undefined for a branch the deployment did not open. */
+export function ticketOfBranch(raw: string | null | undefined): string | undefined {
+  const ref = bare(raw)
+  return ref.startsWith(AGENT_BRANCH) ? ref.slice(AGENT_BRANCH.length) : undefined
+}
 /** True for a pull request the agent opened: its head branch carries the ticket name. */
 export const agentPull = (pull: CnbPull, name?: string): boolean => {
-  // CNB answers the fully qualified ref (refs/heads/agent/<ticket>); the bare form shows up in other responses.
-  const raw = pull.head?.ref ?? ''
-  const prefix = 'refs/heads/'
-  const ref = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw
+  const ref = bare(pull.head?.ref)
   return ref.startsWith(AGENT_BRANCH) && (name === undefined || ref.slice(AGENT_BRANCH.length) === name)
+}
+/** True once a merge request is no longer open, whichever field says so; the list endpoint only returns open ones. */
+export const pullEnded = (pull: CnbPull): boolean => pull.is_merged === true || pull.state === 'merged' || pull.state === 'closed'
+/** How a merge request ended and when, or undefined while it is still open. */
+export function pullOutcome(pull: CnbPull): { outcome: 'merged' | 'closed'; at: string } | undefined {
+  if (!pullEnded(pull)) return undefined
+  const merged = pull.is_merged === true || pull.state === 'merged'
+  return { outcome: merged ? 'merged' : 'closed', at: pull.merged_at || pull.closed_at || pull.updated_at || new Date().toISOString() }
 }
 /**
  * Builds the Trigger of one pull request comment. A review comment counts as a request only when it names the

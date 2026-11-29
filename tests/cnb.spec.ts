@@ -267,6 +267,7 @@ describe('CNB new merge requests', () => {
       commands: { run: async () => JSON.stringify(answers.shift() ?? []) },
       threads: { describe: () => {} },
       receive: async (trigger: unknown) => { received.push(trigger) },
+      tickets: { open: () => [], bindThread: () => {}, threadClosed: () => {} },
       config: () => config,
       configured: () => true,
     }
@@ -314,6 +315,7 @@ describe('CNB first sight of an Issue', () => {
       commands: { run: async () => JSON.stringify(answers.shift() ?? []) },
       threads: { describe: () => {} },
       receive: async (trigger: unknown) => { received.push(trigger) },
+      tickets: { open: () => [], bindThread: () => {}, threadClosed: () => {} },
       config: () => config,
       configured: () => true,
     }
@@ -343,5 +345,71 @@ describe('CNB first sight of an Issue', () => {
     const round = await pollRound(ctx as never, config as never, new AbortController().signal)
     expect(round.triggers).toBe(0)
     expect(received).toHaveLength(0)
+  })
+})
+
+describe('CNB merge request lifecycle', () => {
+  const base = { repository: 'group/sub/repo', cli: 'cnb', agentUsername: 'hongqing.liu', observeIssues: false,
+    tokenFile: '', pollSeconds: 60, pageSize: 100 }
+  const own = (extra: Record<string, unknown> = {}) => ({ number: '9', title: 'MR', body: '', state: 'open',
+    created_at: '2026-11-28T18:00:00Z', last_acted_at: '2026-11-28T18:00:00Z',
+    author: { username: 'hongqing.liu', is_npc: false }, head: { ref: 'refs/heads/agent/readme-title' }, ...extra })
+  /** Runs one round with the merge requests that were open before it, and records what the Source told the tickets. */
+  const round = async (answers: unknown[], known?: string[], tickets: unknown[] = []) => {
+    const stored = new Map<string, unknown>()
+    stored.set('cnb-since', '2026-11-28T17:59:00Z')
+    if (known) stored.set('cnb-open-pulls', known)
+    const bound: Array<{ id: string; thread: unknown; own: boolean }> = []
+    const closed: Array<{ thread: unknown; outcome: string; at: string }> = []
+    const ctx = {
+      state: { get: (key: string) => stored.get(key), set: (key: string, value: unknown) => stored.set(key, value) },
+      commands: { run: async () => JSON.stringify(answers.shift() ?? []) },
+      threads: { describe: () => {} },
+      receive: async () => {},
+      tickets: { open: () => tickets, bindThread: (id: string, thread: unknown, isOwn: boolean) => { bound.push({ id, thread, own: isOwn }) },
+        threadClosed: (thread: unknown, outcome: string, at: string) => { closed.push({ thread, outcome, at }) } },
+      config: () => base,
+      configured: () => true,
+    }
+    const done = await pollRound(ctx as never, base as never, new AbortController().signal)
+    return { done, bound, closed, stored }
+  }
+
+  it('binds a merge request the deployment opened to the ticket whose branch carries its name', async () => {
+    const ticket = { id: 't1', execution: { name: 'readme-title' }, follows: [] }
+    const { bound, stored } = await round([[], [own()], []], undefined, [ticket])
+    expect(bound).toEqual([{ id: 't1', thread: { source: 'cnb', id: 'pull:9' }, own: true }])
+    expect(stored.get('cnb-open-pulls')).toEqual(['9'])
+  })
+
+  it('leaves a ticket that follows another open merge request alone, and binds nothing when two tickets share the name', async () => {
+    const busy = { id: 't1', execution: { name: 'readme-title' }, follows: [{ thread: 'cnb:pull:8', own: true }] }
+    expect((await round([[], [own()], []], undefined, [busy])).bound).toEqual([])
+    const twins = [{ id: 'a', execution: { name: 'readme-title' }, follows: [] }, { id: 'b', execution: { name: 'readme-title' }, follows: [] }]
+    expect((await round([[], [own()], []], undefined, twins)).bound).toEqual([])
+  })
+
+  it('ends the thread of a merge request merged since the previous round', async () => {
+    const merged = own({ state: 'closed', is_merged: true, merged_at: '2026-11-28T18:10:00Z' })
+    const { closed, stored } = await round([[], [], merged], ['9'])
+    expect(closed).toEqual([{ thread: { source: 'cnb', id: 'pull:9' }, outcome: 'merged', at: '2026-11-28T18:10:00Z' }])
+    // The request is no longer open, so it drops out of the tracked list.
+    expect(stored.get('cnb-open-pulls')).toEqual([])
+  })
+
+  it('ends a merge request closed without merging as closed, and never twice', async () => {
+    const shut = own({ state: 'closed', closed_at: '2026-11-28T18:12:00Z' })
+    const { closed } = await round([[], [], shut], ['9'])
+    expect(closed).toEqual([{ thread: { source: 'cnb', id: 'pull:9' }, outcome: 'closed', at: '2026-11-28T18:12:00Z' }])
+    // Nothing was open before this round, so the same read reports nothing.
+    const again = await round([[], [], shut])
+    expect(again.closed).toEqual([])
+  })
+
+  it('keeps a merge request that is still open known, and a reopened one ends nothing', async () => {
+    // The list request answered without it, so its own read decides: it is open, so it stays tracked for a later round.
+    const kept = await round([[], [], own({ state: 'open' })], ['9'])
+    expect(kept.closed).toEqual([])
+    expect(kept.stored.get('cnb-open-pulls')).toEqual(['9'])
   })
 })
