@@ -4,6 +4,7 @@ import type { MandateBasis } from '../src/core/index.ts'
 import { migrateSettings } from '../src/app/migration.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
+import { cnbKind } from '../src/sources/cnb.ts'
 import { githubKind } from '../src/sources/github.ts'
 import type { Thread, Ticket, Trigger } from '../src/core/index.ts'
 
@@ -18,7 +19,7 @@ const base = SettingsSchema.parse({
 })
 function setup(settings: Settings = base) {
   const sources = new SourceRegistry(() => settings)
-  sources.register(feishuKind); sources.register(githubKind)
+  sources.register(feishuKind); sources.register(githubKind); sources.register(cnbKind)
   return { sources, policy: settingsPolicy(settings, sources), version: policyVersion(settings) }
 }
 const { sources, policy } = setup()
@@ -482,5 +483,62 @@ describe('bots and events without a sender', () => {
       ['pulls', { listedUnaddressed: false, unlistedAddressed: true, unlistedUnaddressed: false }],
       ['comments', { listedUnaddressed: false, unlistedAddressed: true, unlistedUnaddressed: false }],
       ['ci', { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false }]])
+  })
+})
+
+describe('CNB admission', () => {
+  const MEMBER = 'hongqing.liu'
+  const settingsOf = (config: Record<string, unknown> = {}, admission: Record<string, Record<string, string>> = {}) => SettingsSchema.parse({ ...base,
+    sources: { ...base.sources, cnb: { enabled: true, config: { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: MEMBER, ...config } } },
+    policy: { ...base.policy, sources: { ...base.policy.sources, cnb: { allowed: [{ id: MEMBER, name: '刘洪青' }], admission } } } })
+  const cnb = (kind: string, from = MEMBER, addressed?: 'mention'): Trigger => ({ id: 'c', source: 'cnb',
+    threads: [{ source: 'cnb', id: 'issue:1' }], actor: { source: 'cnb', id: from }, human: true, at: '', text: 'x',
+    ...addressed ? { addressed } : {}, meta: { number: '1', kind } })
+  const gate = (settings: Settings, trigger: Trigger) => setup(settings).policy.gate(trigger, thread(), [])
+
+  it('grants an explicit request whenever a listed user mentions the agent, whatever the switches say', () => {
+    for (const kind of ['issue', 'issue-comment', 'pull', 'pull-comment'])
+      expect(gate(settingsOf(), cnb(kind, MEMBER, 'mention'))).toMatchObject({ admissible: true, strength: 'explicit',
+        basis: { source: 'cnb', row: kind === 'issue' ? 'issue' : kind, sender: '刘洪青', via: 'addressed' } })
+  })
+
+  it('receives a new Issue without a mention only with its switch on, through the row of that Issue', () => {
+    // The Source does not receive it, so the gate reports the missing mention rather than a table verdict.
+    expect(gate(settingsOf(), cnb('issue'))).toEqual({ admissible: false, reason: 'no_mention' })
+    expect(gate(settingsOf({ observeIssues: true }), cnb('issue'))).toMatchObject({ admissible: true, strength: 'inferred',
+      basis: { via: 'admission', row: 'issue', cell: 'listedUnaddressed' } })
+  })
+
+  it('keeps a sender off every list out until the cell admits it', () => {
+    const other = 'someone.else'
+    expect(gate(settingsOf({ observeIssues: true }), cnb('issue', other))).toEqual({ admissible: false, reason: 'not_a_member' })
+    expect(gate(settingsOf({ observeIssues: true }, { issue: { unlistedUnaddressed: 'inferred' } }), cnb('issue', other)))
+      .toMatchObject({ admissible: true, strength: 'inferred', basis: { row: 'issue', cell: 'unlistedUnaddressed' } })
+    // An unlisted sender who addresses the agent is a cell of its own, and defaults to ignore.
+    expect(gate(settingsOf({}, { issue: { unlistedAddressed: 'explicit' } }), cnb('issue', other, 'mention')))
+      .toMatchObject({ admissible: true, strength: 'explicit', basis: { row: 'issue', cell: 'unlistedAddressed' } })
+  })
+
+  it('keeps each row on its own switch: a comment needs the comment switch, a merge request its own', () => {
+    expect(gate(settingsOf({ observeIssues: true }), cnb('issue-comment'))).toEqual({ admissible: false, reason: 'no_mention' })
+    expect(gate(settingsOf({ observeComments: true }), cnb('issue-comment')))
+      .toMatchObject({ admissible: true, strength: 'inferred', basis: { row: 'issue-comment', cell: 'listedUnaddressed' } })
+    expect(gate(settingsOf({ observeComments: true }), cnb('pull-comment')))
+      .toMatchObject({ admissible: true, strength: 'inferred', basis: { row: 'pull-comment' } })
+    expect(gate(settingsOf({ observePulls: true }), cnb('pull-comment'))).toEqual({ admissible: false, reason: 'no_mention' })
+    expect(gate(settingsOf({ observePulls: true }), cnb('pull')))
+      .toMatchObject({ admissible: true, strength: 'inferred', basis: { row: 'pull', cell: 'listedUnaddressed' } })
+    // With candidates off, the table alone decides and the default is ignore.
+    expect(gate(SettingsSchema.parse({ ...settingsOf({ observeIssues: true }), eval: { ...base.eval, mode: 'off' } }), cnb('issue')))
+      .toEqual({ admissible: false, reason: 'no_mention' })
+  })
+
+  it('revalidates an inferred Mandate against the cell that granted it', () => {
+    const basis: MandateBasis = { via: 'admission', source: 'cnb', scope: { number: '1', kind: 'issue' }, row: 'issue',
+      cell: 'listedUnaddressed', observation: { mode: 'auto' }, rules: [] }
+    const mandate = { strength: 'inferred' as const, policyVersion: '', actor: { source: 'cnb', id: MEMBER }, scope: '', basis }
+    expect(setup(settingsOf({ observeIssues: true })).policy.revalidate(mandate)).toBe(true)
+    expect(setup(settingsOf({ observeIssues: true }, { issue: { listedUnaddressed: 'ignore' } })).policy.revalidate(mandate)).toBe(false)
+    expect(setup(settingsOf({ observeIssues: true })).sources.scope(cnb('issue'))).toEqual({ listened: true, observed: true, row: 'issue' })
   })
 })
