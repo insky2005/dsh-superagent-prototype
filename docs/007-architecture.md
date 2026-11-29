@@ -372,11 +372,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
-| `src/sources/cnb.ts` | The CNB kind and plugin entry, exported as `./cnb-watch`: one repository's Issues and Issue comments, its own policy part and execution variables |
-| `src/sources/cnb-read.ts` | The CNB polling loop, the per-Issue activity cursor, the thread context an assessment reads (Issue body and comments), and `cnbRequest`, the `<cli> <METHOD> <path> [json body]` call |
+| `src/sources/cnb.ts` | The CNB kind and plugin entry, exported as `./cnb-watch`: one repository's Issues, merge requests, comments and default-branch CI, its own policy part (five admission rows) and execution variables |
+| `src/sources/cnb-read.ts` | The CNB polling loop (open and closed Issues, merge requests and their end, the default branch's CI), the per-Issue activity cursor, the thread context an assessment reads, and `cnbRequest`, the `<cli> <METHOD> <path> [json body]` call |
 | `src/sources/cnb-trigger.ts` | CNB comments and newly opened Issues as Triggers, the `@username(显示名)` mention rule, Thread ids and web links |
 | `src/sources/cnb-channel.ts` | The CNB Channel: Issue and merge-request comments, `sent` or `gone`, and the marker that keeps a retry from posting twice |
 | `src/sources/cnb-pull.ts` | The merge requests a ticket's `agent/<ticket>` branch opened, their review comments as Triggers, and the pull Thread and page |
+| `src/sources/cnb-ci.ts` | CNB commit statuses of a branch head: which checks failed or still run, the one-line summary a Trigger carries, and the Thread fact the panel shows |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
