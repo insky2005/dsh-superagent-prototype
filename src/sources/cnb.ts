@@ -39,9 +39,10 @@ export type CnbConfig = z.infer<typeof CnbConfigSchema>
 /** The admission row a Trigger belongs to; an older Trigger without a kind is an Issue comment, the first kind there was. */
 const ROW_OF = { issue: 'issue', pull: 'pull', 'issue-comment': 'issue-comment', 'pull-comment': 'pull-comment', ci: 'ci' } as const
 type Row = keyof typeof ROW_OF
-function rowOf(meta: Record<string, unknown>): Row {
-  // CI carries no Issue or merge request, so it is recognised by its own flag rather than a kind.
-  if (meta.ci === true) return 'ci'
+function rowOf(meta: Record<string, unknown>): Row | undefined {
+  // CI is recognised by its own flag rather than a kind. Only the default branch's CI is a receiving scope: a merge
+  // request's checks reach the ticket that follows that request, never a candidate of their own, as on GitHub.
+  if (meta.ci === true) return typeof meta.branch === 'string' ? 'ci' : undefined
   const kind = String(meta.kind ?? '')
   return kind in ROW_OF ? ROW_OF[kind as Row] : 'issue-comment'
 }
@@ -84,7 +85,7 @@ export const cnbKind: SourceKind<CnbConfig> = {
   // whether events of that row are received without addressing the agent; otherwise only a mention reaches the gate.
   scope: (input, config) => {
     const row = rowOf(input.meta)
-    return { listened: true, observed: config[OBSERVED[row]], row }
+    return row === undefined ? { listened: true, observed: false } : { listened: true, observed: config[OBSERVED[row]], row }
   },
   // `#7` or the page of an Issue or a merge request names either Thread, because CNB numbers them apart.
   find: query => {
@@ -132,10 +133,12 @@ export const cnbKind: SourceKind<CnbConfig> = {
   environment: {
     variables: [
       { key: 'DSH_SUPERAGENT_CNB_REPO', description: { zh: 'CNB 仓库，形如 group/sub/repo', en: 'The CNB repository, as group/sub/repo' } },
+      { key: 'DSH_SUPERAGENT_CNB_ACCOUNT', description: { zh: '智能体的 CNB 用户名。评论以它出现，提交也署它；请求里写明作者时按请求里的作者提交', en: "The agent's CNB username. Comments appear as it and commits are authored as it, unless a request names another author" } },
       { key: 'DSH_SUPERAGENT_CNB_NUMBER', description: { zh: '接下工单的 Issue 编号；工单不是从 CNB 来的时为空', en: 'The Issue number that started the ticket; empty when the ticket did not start on CNB' } },
     ],
     values: ({ config, trigger }) => ({
       DSH_SUPERAGENT_CNB_REPO: config.repository,
+      DSH_SUPERAGENT_CNB_ACCOUNT: config.agentUsername,
       DSH_SUPERAGENT_CNB_NUMBER: trigger?.source === SOURCE ? String(trigger.meta.number ?? '') : '',
     }),
   },

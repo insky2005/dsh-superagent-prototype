@@ -538,6 +538,10 @@ describe('CNB admission', () => {
       actor: { source: 'cnb', id: '' }, human: false, at: '', text: 'CI failed', meta: { ci: true, branch: 'main' } })
     // No sender, so only the cell of a sender off the list applies: it defaults to ignore.
     expect(gate(settingsOf({ observeCi: true }), ci())).toEqual({ admissible: false, reason: 'admission_ignored' })
+    const pullCi = (): Trigger => ({ id: 'pull-ci', source: 'cnb', threads: [{ source: 'cnb', id: 'pull:9' }],
+      actor: { source: 'cnb', id: '' }, human: false, at: '', text: 'CI failed', meta: { number: '9', kind: 'pull', ci: true } })
+    expect(gate(settingsOf({ observeCi: true }, { ci: { unlistedUnaddressed: 'inferred' } }), pullCi()))
+      .toEqual({ admissible: false, reason: 'not_human' })
     const admitted = gate(settingsOf({ observeCi: true }, { ci: { unlistedUnaddressed: 'inferred' } }), ci())
     expect(admitted).toMatchObject({ admissible: true, strength: 'inferred',
       basis: { via: 'admission', cell: 'unlistedUnaddressed', row: 'ci', observation: { mode: 'auto' } } })

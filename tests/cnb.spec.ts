@@ -637,3 +637,20 @@ describe('CNB merge request CI', () => {
     expect(stored.get('cnb-pull-ci:9')).toMatchObject({ revision: 2 })
   })
 })
+
+describe('CNB alignment with GitHub', () => {
+  const config = { repository: 'group/sub/repo', cli: 'cnb', agentUsername: 'hongqing.liu', observeIssues: false,
+    observePulls: false, observeComments: false, observeCi: true, ciBranch: 'main', tokenFile: '', pollSeconds: 60, pageSize: 100 }
+
+  it('gives a merge request checks no receiving scope, so they never make a candidate of their own', () => {
+    expect(cnbKind.scope!({ meta: { ci: true, branch: 'main', sha: 'abc', revision: 1 } }, config))
+      .toEqual({ listened: true, observed: true, row: 'ci' })
+    expect(cnbKind.scope!({ meta: { ci: true, number: '9', kind: 'pull', revision: 1 } }, config))
+      .toEqual({ listened: true, observed: false })
+  })
+
+  it('names the agent account a ticket commits as, as GitHub names its own', () => {
+    const values = cnbKind.environment!.values({ deployment: undefined, config, trigger: undefined } as never)
+    expect(values).toMatchObject({ DSH_SUPERAGENT_CNB_REPO: 'group/sub/repo', DSH_SUPERAGENT_CNB_ACCOUNT: 'hongqing.liu' })
+  })
+})

@@ -59,6 +59,7 @@ Each Source's Policy has an admission table. Its rows are receiving scopes:
 
 - **Feishu:** each configured chat, other chats the bot receives mentions from, and direct messages. Other chats are received only when **其他群** is set to **仅 @** on the Feishu card.
 - **GitHub:** new Issues, new pull requests, comments and the default branch's CI.
+- **CNB:** new Issues, new merge requests, Issue comments, merge request comments and the default branch's CI. A merge request's own checks are not a row: they reach the Ticket that follows that request, as on GitHub.
 
 A row has up to three cells. Each cell decides whether a message becomes an explicit request, an inferred candidate or nothing:
 
