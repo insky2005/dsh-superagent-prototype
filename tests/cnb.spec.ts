@@ -3,7 +3,7 @@ import { activityTrigger, cnbChannel, cnbPage, cnbThread, cnbThreadId, issueTrig
 import { cnbKind } from '../src/sources/cnb.ts'
 import { cnbThreadContext, pollRound, retryDelay } from '../src/sources/cnb-read.ts'
 import { agentPull, cnbPullPage, cnbPullThread, cnbPullThreadId, pullCommentTrigger, pullTrigger } from '../src/sources/cnb-pull.ts'
-import { ciCounts, ciFailures, ciSummary, type CiSnapshot } from '../src/sources/cnb-ci.ts'
+import { ciCounts, ciFailures, ciSummary, pullCiTrigger, snapshotOf, type CiSnapshot } from '../src/sources/cnb-ci.ts'
 
 const agent = { repository: 'group/sub/repo', cli: 'cnb-agent', agentUsername: 'hongqing.liu' }
 const issue = { number: '1', title: 'Welcome' }
@@ -300,7 +300,7 @@ describe('CNB new merge requests', () => {
   it('reads the comments of a merge request someone else opened when comments are received', async () => {
     const received: Array<{ meta: Record<string, unknown>; text: string }> = []
     const comment = { id: 'c1', body: '这里缩进不对', created_at: '2026-11-28T17:03:00Z', author: { username: 'someone.else', is_npc: false } }
-    const done = await round([[], [pull], [comment]], received as unknown[], '2026-11-28T17:01:00Z', { ...base, observeComments: true })
+    const done = await round([[], [pull], [comment], { sha: pull.head.ref, statuses: [] }], received as unknown[], '2026-11-28T17:01:00Z', { ...base, observeComments: true })
     expect(done.triggers).toBe(1)
     expect(received[0]!.meta.kind).toBe('pull-comment')
     expect(received[0]!.text).toBe('这里缩进不对')
@@ -580,5 +580,60 @@ describe('CNB retry delay', () => {
     expect(retryDelay(2, 60)).toBe(240)
     expect(retryDelay(9, 60)).toBe(960)
     expect(retryDelay(9, 600)).toBe(3600)
+  })
+})
+
+describe('CNB merge request CI', () => {
+  const base = { repository: 'group/sub/repo', cli: 'cnb', agentUsername: 'hongqing.liu', observeIssues: false,
+    observePulls: false, observeComments: false, observeCi: false, ciBranch: 'main', tokenFile: '', pollSeconds: 60, pageSize: 100 }
+  const pull = { number: '9', title: 'MR', body: '', state: 'open', created_at: '2026-11-28T18:00:00Z',
+    last_acted_at: '2099-01-01T00:00:00Z', author: { username: 'hongqing.liu', is_npc: false },
+    head: { ref: 'refs/heads/agent/readme-title', sha: 'a28b048' } }
+
+  it('replies in the merge request it belongs to', () => {
+    const trigger = pullCiTrigger('group/sub/repo', 'cnb', '9', 2, 'CI failed 1/1 on MR #9 at a28b048: build', 'https://cnb.cool/x')
+    expect(trigger.threads).toEqual([{ source: 'cnb', id: 'pull:9' }])
+    expect(trigger.channel?.address).toEqual({ repository: 'group/sub/repo', number: '9', cli: 'cnb', kind: 'pull' })
+    expect(trigger.human).toBe(false)
+    expect(trigger.meta).toEqual({ number: '9', kind: 'pull', ci: true, revision: 2 })
+  })
+
+  it('fingerprints the same set however CNB orders it', () => {
+    const one = snapshotOf('a28b048', [{ name: 'build', state: 'success' }, { name: 'lint', state: 'failure' }])
+    const other = snapshotOf('a28b048', [{ name: 'lint', state: 'failure' }, { name: 'build', state: 'success' }])
+    expect(JSON.stringify(one)).toBe(JSON.stringify(other))
+  })
+
+  /** Runs rounds over a stub whose state outlives them, answering Issues, pulls, comments and the pull's checks. */
+  const harness = () => {
+    const stored = new Map<string, unknown>([['cnb-since', '2026-11-28T17:00:00Z']])
+    const received: Array<{ meta: Record<string, unknown>; text: string }> = []
+    const run = async (statuses: unknown[]) => {
+      const answers: unknown[] = [[], [pull], [], { sha: 'a28b048', statuses }, []]
+      const ctx = {
+        state: { get: (key: string) => stored.get(key), set: (key: string, value: unknown) => stored.set(key, value) },
+        commands: { run: async () => JSON.stringify(answers.shift() ?? []) },
+        threads: { describe: () => {} },
+        receive: async (trigger: unknown) => { received.push(trigger as never) },
+        tickets: { open: () => [], bindThread: () => {}, threadClosed: () => {} },
+        config: () => base,
+        configured: () => true,
+      }
+      return pollRound(ctx as never, base as never, new AbortController().signal)
+    }
+    return { run, received, stored }
+  }
+
+  it('stays quiet on the baseline, reports a change, and never repeats an unchanged set', async () => {
+    const { run, received, stored } = harness()
+    // The first read of a merge request establishes its baseline, whatever the pipeline already said.
+    expect((await run([{ name: 'build', state: 'failure' }])).triggers).toBe(0)
+    expect(received).toHaveLength(0)
+    expect((await run([{ name: 'build', state: 'success' }])).triggers).toBe(1)
+    expect(received[0]!.text).toContain('CI passed 1/1 on MR #9')
+    expect(received[0]!.meta).toMatchObject({ ci: true, kind: 'pull', revision: 1 })
+    expect((await run([{ name: 'build', state: 'success' }])).triggers).toBe(0)
+    expect((await run([{ name: 'build', state: 'pending' }])).triggers).toBe(1)
+    expect(stored.get('cnb-pull-ci:9')).toMatchObject({ revision: 2 })
   })
 })

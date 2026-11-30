@@ -1,13 +1,14 @@
 /** CNB polling: Issue comments as Triggers, with a per-Issue activity cursor and health reporting. */
 import { z } from 'zod'
-import { threadKey } from '../core/index.ts'
+import { key, threadKey } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import type { CnbConfig } from './cnb.ts'
 import { PullCommentSchema, PullSchema, agentPull, cnbPullPage, cnbPullThread, pullCommentTrigger, pullOutcome, pullTrigger, ticketOfBranch,
   type CnbPull, type CnbPullComment } from './cnb-pull.ts'
 import { ActivitySchema, SOURCE, activityTrigger, cnbPage, cnbThread, issueTrigger, type CnbActivity, type CnbAgent,
   type CnbIssueDetail } from './cnb-trigger.ts'
-import { StatusSchema, branchCiTrigger, ciCounts, ciFact, ciFailures, ciSummary, type CiSnapshot } from './cnb-ci.ts'
+import { PullStatusesSchema, StatusSchema, branchCiTrigger, ciCounts, ciFact, ciFailures, ciSummary, pullCiTrigger, snapshotOf,
+  type CiSnapshot } from './cnb-ci.ts'
 import type { SourceContext } from './host.ts'
 import type { ContextMessage, ThreadContext } from './kind.ts'
 import { pause } from './poll.ts'
@@ -301,6 +302,30 @@ async function readPullComments(ctx: SourceContext, config: CnbConfig, number: s
   if (newest) ctx.state.set(cursorKey, newest)
   return fresh
 }
+/**
+ * Reads the checks of a merge request's head and reports a change once. The first read of a request establishes its
+ * baseline, so a pipeline that already failed before this Source saw the request is not announced as fresh work.
+ */
+async function pollPullCi(ctx: SourceContext, config: CnbConfig, pull: CnbPull): Promise<number> {
+  const answer = PullStatusesSchema.parse(await cnbRequest(ctx, config.cli, 'GET',
+    '/' + config.repository + '/-/pulls/' + pull.number + '/commit-statuses'))
+  const snapshot = snapshotOf(answer.sha || pull.head?.sha || '', answer.statuses ?? [])
+  const fingerprint = key(JSON.stringify(snapshot))
+  const previous = ctx.state.get(KV.cnb.pullCi(pull.number))
+  let revision = previous?.revision ?? 0
+  let triggers = 0
+  if (!previous) revision = 0
+  else if (previous.fingerprint !== fingerprint) {
+    revision += 1
+    await ctx.receive(pullCiTrigger(config.repository, config.cli, pull.number, revision,
+      ciSummary(snapshot, 'MR #' + pull.number, '/' + config.repository + '/-/pulls/' + pull.number + '/commit-statuses'),
+      cnbPullPage(config.repository, pull.number)))
+    triggers = 1
+  }
+  if (previous?.fingerprint !== fingerprint) ctx.state.set(KV.cnb.pullCi(pull.number), { fingerprint, revision })
+  ctx.threads.describe(threadKey(cnbPullThread(pull.number)), { facts: { ci: ciFact(ciCounts(snapshot)) } })
+  return triggers
+}
 /** Reads one merge request: the list only returns open ones, so its end needs this read. */
 async function readPullDetail(ctx: SourceContext, config: CnbConfig, number: string): Promise<CnbPull> {
   return PullSchema.parse(await cnbRequest(ctx, config.cli, 'GET', '/' + config.repository + '/-/pulls/' + number))
@@ -391,6 +416,8 @@ async function pollPulls(ctx: SourceContext, config: CnbConfig, agent: CnbAgent,
       }
       return count
     })) ?? 0
+    // The checks are their own item: a pipeline read that fails must not discard the review comments just delivered.
+    triggers += (await isolated(ctx, round, 'MR #' + pull.number + ' checks', () => pollPullCi(ctx, config, pull))) ?? 0
   }
   // Only the branches this deployment opened are tracked, so flipping a switch never reports someone else's request.
   const own = pulls.filter(pull => agentPull(pull))

@@ -1,7 +1,8 @@
 /** CNB commit statuses: what a branch's head reports about its pipeline, and how a change becomes a Trigger. */
 import { z } from 'zod'
 import { key, type ThreadFact, type Trigger } from '../core/index.ts'
-import { SOURCE } from './cnb-trigger.ts'
+import { cnbPullThread } from './cnb-pull.ts'
+import { SOURCE, cnbChannel } from './cnb-trigger.ts'
 
 /** One status check of a commit; CNB names it in `context` or `name` and reports how it went in `state`. */
 export const StatusSchema = z.looseObject({
@@ -24,6 +25,14 @@ export const statusFailed = (status: CnbStatus): boolean => FAILING.has(stateOf(
 export const statusRunning = (status: CnbStatus): boolean => !statusFailed(status) && !PASSING.has(stateOf(status))
 /** The statuses of one commit, which is what a branch's CI is reported from. */
 export interface CiSnapshot { head: string; statuses: CnbStatus[] }
+/** What a merge request's status read answers: the head commit it read and the checks reported for it. */
+export const PullStatusesSchema = z.looseObject({ sha: z.string().nullish(), state: z.string().nullish(),
+  statuses: z.array(StatusSchema).nullish() })
+/** A snapshot with its checks ordered, so the same set always fingerprints the same way. */
+export function snapshotOf(head: string, statuses: readonly CnbStatus[]): CiSnapshot {
+  const order = (status: CnbStatus): string => statusName(status) + ':' + (status.state ?? '')
+  return { head, statuses: [...statuses].sort((a, b) => order(a).localeCompare(order(b))) }
+}
 export function ciCounts(snapshot: CiSnapshot): { failed: number; running: number } {
   return { failed: snapshot.statuses.filter(statusFailed).length, running: snapshot.statuses.filter(statusRunning).length }
 }
@@ -56,4 +65,13 @@ export function branchCiTrigger(branch: string, sha: string, revision: number, s
   return { id: key('cnb-ci', branch, String(revision)), source: SOURCE, threads: [{ source: SOURCE, id: 'ci:' + branch }],
     actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(), text: summary, url,
     meta: { ci: true, branch, sha, revision } }
+}
+/**
+ * Builds a Trigger for a change in a ticket's own merge request's checks. Unlike the default branch, this one has a
+ * conversation: the merge request, where the failing pipeline is the reviewer's business, so a reply goes there.
+ */
+export function pullCiTrigger(repository: string, cli: string, number: string, revision: number, summary: string, url: string): Trigger {
+  return { id: key('cnb-ci', 'pull:' + number, String(revision)), source: SOURCE, threads: [cnbPullThread(number)],
+    actor: { source: SOURCE, id: '' }, human: false, at: new Date().toISOString(), text: summary,
+    channel: cnbChannel(repository, number, cli, 'pull'), url, meta: { number, kind: 'pull', ci: true, revision } }
 }
