@@ -24,6 +24,10 @@ export interface SourceContextDeps {
   readonly feishuProblem?: SetupProblem | undefined
   /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /** Adds an actor to a Source's allowed list; the runtime writes it through Settings. */
+  grant?(source: string, actor: { id: string; name?: string }): Promise<void>
+  /** Adds a group to a Source's configuration; the runtime writes it through Settings. */
+  bindGroup?(source: string, actor: { id: string }, group: { conversationId: string; name?: string }, target: 'receive' | 'observe'): Promise<void>
 }
 
 /**
@@ -64,6 +68,9 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
     },
     triggers: { get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0] },
     notify: message => { deps.outbox.send(message) },
+    ...deps.grant ? { grant: (actor: { id: string; name?: string }) => deps.grant!(kind.kind, actor) } : {},
+    ...deps.bindGroup ? { bindGroup: (actor: { id: string }, group: { conversationId: string; name?: string }, target: 'receive' | 'observe') =>
+      deps.bindGroup!(kind.kind, actor, group, target) } : {},
     report: (entry, value) => {
       if (!kind.health.includes(entry)) throw new Error(`The ${kind.kind} Source has no health entry ${entry}`)
       health.get(entry)?.set(value)

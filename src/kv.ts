@@ -64,6 +64,27 @@ export const KV = {
     itemFailure: family<number, [item: string]>('cnb-item-failure:'),
     /** Per merge request: the fingerprint of its last CI read, and how many changes were reported. */
     pullCi: family<{ fingerprint: string; revision: number }, [number: string]>('cnb-pull-ci:') },
+  /** DingTalk Source: content fingerprints already received (the gateway redelivers), and outbound messages already sent. */
+  dingtalk: { seen: record<Record<string, number>>('dingtalk-seen'), sent: record<Record<string, string>>('dingtalk-sent'),
+    /** The pending one-time code that lets the next private message bind its sender, and the sender once bound. */
+    bind: record<{ code: string; expiresAt: number; actor?: { id: string; name?: string }; boundAt?: string }>('dingtalk-bind'),
+    /** The pending code an allowed person sends while mentioning the bot in a group, and the group once bound. */
+    groupBind: record<{ code: string; expiresAt: number; target: 'receive' | 'observe';
+      group?: { conversationId: string; name?: string }; boundAt?: string }>('dingtalk-group-bind'),
+    /** A timestamp changed after a panel dws login, so the running observer restarts without waiting for backoff. */
+    observerKick: record<number>('dingtalk-observer-kick'),
+    /** Observer senders' openDingTalkId to their staff userId, so group and direct messages name one person. */
+    openIds: record<Record<string, string>>('dingtalk-open-ids'),
+    /** Numbered topics per group, created by an @mention carrying `#N`; messages with the same number share their Thread. */
+    topics: record<Record<string, { conversationId: string; number: string; title: string; createdBy: string; createdAt: string }>>('dingtalk-topics'),
+    /** Auto-learned openDingTalkId of the bot itself, so the observer drops its own replies even without the manual field. */
+    botOpenId: record<string>('dingtalk-bot-open-id'),
+    /** The bot's display name, learned from its own observer messages, so `@Name #1` can be recognized exactly. */
+    botName: record<string>('dingtalk-bot-name'),
+    /** The enterprise a robot callback came from; compared with the dws profile to warn about a mismatched scan/login. */
+    appCorp: record<{ id: string; at: string }>('dingtalk-app-corp'),
+    /** Last strict-mode usage hint per group, so an unnumbered @mention gets help without spamming. */
+    strictHint: record<Record<string, number>>('dingtalk-strict-hint') },
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },

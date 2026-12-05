@@ -135,6 +135,7 @@ function sourceSettings(): SourceView[] {
     const policy = kind.policy && { fields: kind.policy.fields, explicit: kind.policy.explicit, ...kind.policy.rows
       ? { rows: kind.policy.rows(config) } : {}, ...sync ? { sync } : {} }
     return { id: kind.kind, kind: kind.kind, title: kind.title, description: kind.description, installed: true,
+      health: kind.health.map(name => ({ name, ...healthOf(name) })),
       value: { enabled: server.settings.sources[kind.kind]?.enabled ?? true, config },
         revision: server.revisions[`source:${kind.kind}`] ?? 0,
       restarts: SETUP_FIELDS[kind.kind] ?? [], fields: kind.fields, facts: kind.facts?.(resolved()) ?? {},
@@ -300,6 +301,16 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'GET sources': { answer: sourceStatuses },
   'GET settings': { answer: settingsView },
+  'POST sources/:id/dingtalk/credentials': { body: true, answer: () => ({ credentialsFile: '/tmp/app.json' }) },
+  'POST sources/:id/dingtalk/binding': { answer: () => ({ code: 'ABCD1234', expiresAt: '' }) },
+  'GET sources/:id/dingtalk/binding': { answer: () => ({ status: 'waiting' as const }) },
+  'POST sources/:id/dingtalk/group-binding': { body: true, answer: () => ({ code: 'WXYZ1234', expiresAt: '', target: 'receive' as const }) },
+  'GET sources/:id/dingtalk/group-binding': { answer: () => ({ status: 'waiting' as const }) },
+  'POST sources/:id/dingtalk/observer/login': { answer: () => ({ loginId: 'login-1' }) },
+  'GET sources/:id/dingtalk/observer/login/:login': { answer: () => ({ status: 'waiting' as const }) },
+  'POST sources/:id/dingtalk/registration': { answer: () => ({ registrationId: 'registration-1',
+    verificationUriComplete: 'https://open-dev.dingtalk.com/x?user_code=CODE', userCode: 'CODE', qr: 'QR', expiresAt: '' }) },
+  'GET sources/:id/dingtalk/registration/:registration': { answer: () => ({ status: 'waiting' as const }) },
   'POST sources/:id/labels': { answer: () => {
     // Label refresh failures come from the bot CLI and are returned verbatim.
     if (server.joinError) return refuse(500, server.joinError)

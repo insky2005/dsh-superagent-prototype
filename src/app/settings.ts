@@ -13,6 +13,7 @@ import type { Sessions } from './sessions.ts'
 import { setupChanged, type Setup } from './setup.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
+import { sameName } from '../infra/text.ts'
 
 /**
  * Indicates an optimistic concurrency conflict when saving or syncing a settings block against a stale revision.
@@ -213,6 +214,32 @@ export class Settings {
     await sessions.delivery('settings:pause')
     this.host.requestPass()
     return { paused }
+  }
+  /** Adds a person to one Source's allowed list; the DingTalk binding flow uses it after a one-time code. */
+  async grant(source: string, actor: { id: string; name?: string }): Promise<void> {
+    const current = this.host.store.settings()
+    const part = current.policy.sources[source] ?? { allowed: [], admission: {} }
+    if (part.allowed.some(entry => sameName(entry.id, actor.id))) return
+    const policy = { ...current.policy, sources: { ...current.policy.sources,
+      [source]: { ...part, allowed: [...part.allowed, { id: actor.id, ...actor.name ? { name: actor.name } : {} }] } } }
+    await this.save('policy', policy, this.host.store.blockRevision('policy'), 'panel')
+  }
+  /** Adds a group to a Source's receiving or observing list, after an allowed person sends a code there. */
+  async bindGroup(source: string, actor: { id: string }, group: { conversationId: string; name?: string }, target: 'receive' | 'observe'): Promise<void> {
+    const current = this.host.store.settings()
+    const allowed = current.policy.sources[source]?.allowed ?? []
+    if (!allowed.some(entry => sameName(entry.id, actor.id))) throw new Error('Only a user on the allowed list can bind a group')
+    const instance = this.host.sources.instance<Record<string, unknown>>(source)
+    if (!instance) throw new Error('The Source is not installed')
+    const config = { ...instance.config }
+    const key = target === 'observe' ? 'observeGroups' : 'chats'
+    if (target === 'observe') config.observe = true
+    const list = Array.isArray(config[key]) ? [...config[key] as Record<string, unknown>[]] : []
+    if (!list.some(item => item.conversationId === group.conversationId)) {
+      list.push({ conversationId: group.conversationId, ...group.name ? { name: group.name } : {} })
+    }
+    config[key] = list
+    await this.save(`source:${source}`, { enabled: instance.enabled, config }, this.host.store.blockRevision(`source:${source}`), 'panel')
   }
   /** Returns the IDs of installed, enabled Sources whose policy section can synchronize now (empty while setup is not configured). */
   syncable(): string[] {

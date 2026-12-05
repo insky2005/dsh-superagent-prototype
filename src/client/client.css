@@ -380,3 +380,10 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-admission-slot { display: inline-flex; flex: none; width: 16px; }
 .dt-info-warn { color: var(--dsw-alias-state-warn-primary); }
 .dt-field-segmented { max-width: 240px; }
+.dt-dingtalk-setup { border-top: 1px solid var(--dsw-alias-border-subtle); padding-top: 12px; margin-top: 12px; }
+.dt-dingtalk-setup .dt-row-buttons { display: flex; flex-wrap: wrap; }
+.dt-dingtalk-manual { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.dt-dingtalk-bind { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.dt-dingtalk-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 18px; letter-spacing: 2px; }
+
+.dt-qr { display: block; width: fit-content; margin: 8px 0; padding: 10px; background: #fff; color: #000; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 8px; line-height: 0.9; letter-spacing: 0; white-space: pre; overflow-x: auto; border-radius: 6px; }

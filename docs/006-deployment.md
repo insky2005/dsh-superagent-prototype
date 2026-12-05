@@ -68,6 +68,22 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
    Both configurations share the keychain entry for the app secret. To remove only the bot configuration, delete its directory; do not run `lark-cli config remove`, which would affect the shared secret.
 
+### DingTalk bot (optional)
+
+1. The bundle inserts the DingTalk Source enabled. Restart after an upgrade, open **Settings › Sources → DingTalk**, and choose **Scan to create an app**. Scan with the DingTalk mobile app and confirm; the panel polls the registration, writes `$DSH_HOME/.dingtalk.json` (mode 600), and the Source connects within seconds. The same registration is available as `node .sa/src/dsh-superagent/lib/dingtalk-setup.js` (`npx dsh-superagent-dingtalk`).
+2. To use an app created by hand instead, choose Stream mode for its robot, grant it the permissions to receive and send messages, publish it, and save its AppKey and AppSecret:
+
+   ```sh
+   umask 077
+   printf '{"clientId":"ding…","clientSecret":"…"}' > "$HOME/.dsh/.dingtalk.json"
+   ```
+
+   Either way, the Source reads `$DSH_HOME/.dingtalk.json` while its credentials field is empty and never prints the secret; the panel shows only the path. Add the bot to the groups it should serve: group messages arrive only when someone mentions it.
+3. Bind people: choose **Bind a DingTalk user**, then private-message the bot `/bind <code>` within ten minutes. The Source adds the sender's `senderStaffId` and name to the Policy's allowed list. Each code binds one person; repeat for more. Set Eval to **Auto** to create Tickets.
+4. To bind a group instead of pasting its ID, choose **Bind a receiving group** or **Bind an observed group** and have an allowed person mention the bot there with `/bind <code>`. The group is added to that list, and observing is switched on for the observed target.
+5. To receive unmentioned group messages too, log `dws` in with an account in the same organization and use **Bind an observed group** (or list the groups). The observer is a personal identity; the Source still replies as the bot, never as that account.
+6. Optional numbered topics: turn on **Numbered topics**. An @mention carrying `#1` creates topic 1 on its own Thread; later messages carrying `#1` join it; `/topic` lists the group's topics. Only an @mention creates a topic, and unnumbered messages stay on the group Thread. For a groups-only strict mode, turn on **Strict topic mode** after Numbered topics: messages without a resolvable topic are ignored, while direct messages, `/topic` and binding commands still work. Bot replies in groups quote the triggering message when the sender's openDingTalkId is known.
+
 ## Install
 
 Run this block once, on a machine that has no `superagent` profile yet:
@@ -144,7 +160,7 @@ Check dsh-superagent: run `scripts/dsh-superagent --profile superagent status` i
 
 Setup must succeed before polling or work starts. Overview lists missing requirements and links to their settings. A settings change runs setup again. If you fix something outside the application, such as CLI authentication, choose **Check again**.
 
-1. **Sources.** Set the GitHub repository (`owner/name`) and agent CLI, for example `/home/me/.local/bin/gh-agent`. Requests normally arrive through the agent account's notifications. A new Issue or comment mentioning the account arrives on the next poll; adding a mention by editing an existing Issue body does not. Post a new comment instead. For Feishu, set the bot CLI, chats, each chat's receive-all or mentions-only mode, and whether to receive direct messages.
+1. **Sources.** Set the GitHub repository (`owner/name`) and agent CLI, for example `/home/me/.local/bin/gh-agent`. Requests normally arrive through the agent account's notifications. A new Issue or comment mentioning the account arrives on the next poll; adding a mention by editing an existing Issue body does not. Post a new comment instead. For Feishu, set the bot CLI, chats, each chat's receive-all or mentions-only mode, and whether to receive direct messages. For DingTalk, leave the credentials field empty to use `$DSH_HOME/.dingtalk.json`, list groups or leave the list empty to serve every group the bot is in, and turn on group observation only when `dws` is logged in to the same organization.
 2. **Policy.** The two example rules can be edited or removed. Under **On each Source**, add the GitHub accounts and Feishu users who may ask for work; until a list has someone, no request can become a Ticket. With Feishu, a chat can be chosen to sync the list from, at startup and on **Sync now**.
 3. **Execution.** The directory root and a prepare command. To give each Ticket a checkout of the repository:
 
@@ -263,6 +279,8 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | `The bot lark-cli allows user identities` | Point the Feishu Source at a bot-only configuration, as in Feishu bot above |
 | `The bot lark-cli does not work.` or `The bot identity of app … is …` | Check the configuration's app id and secret |
 | `The Feishu bot is not a member of the chat.` | Add the bot to the chat in the chat's settings; the next attempt succeeds |
+| `Cannot read the DingTalk credentials file …` | Create it at the named path with mode 600, or point the DingTalk card at the file |
+| `DingTalk group observer` reports an error | Run `dws auth login` with an account in the groups' organization, check `dws event status`, and confirm the group IDs |
 | `status` exits 2 | A part reports an error, which a restart does not fix: `errors` names each part, as listed under Management API, with its detail; each part clears its own entry once it works again |
 | `status` exits 3 | Setup waits: `setup` says what is missing, and the overview links to the setting that fixes it |
 | `status` exits 1 | The service does not run, runs twice, does not answer, or its runtime reports an error; the output and the newest log say which |

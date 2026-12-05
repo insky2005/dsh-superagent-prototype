@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react'
 import type { FieldSpec } from '../sources/kind.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
-import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
+import { Button, DisclosureRow, Dot, Icon, InfoTip, Input, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { sourceMark } from './marks.ts'
 import { usePanel, usePanelData } from './provider.tsx'
@@ -10,6 +10,198 @@ import { setupPage, settingsRoute, type Route } from './route.ts'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { CheckSetupButton, Hint, LabelValue, LoadState, SetupMessage, StatusHead, When } from './widgets.tsx'
+
+/** Scan-to-create setup shown on the DingTalk Source card: start a registration, show its QR, and poll it. */
+function DingtalkSetup({ source }: { source: SourceView }) {
+  const { t, call } = usePanel()
+  const { reload } = useSettings()
+  const [registration, setRegistration] = useState<{ registrationId: string; verificationUriComplete: string; userCode?: string; qr: string | null }>()
+  const [status, setStatus] = useState<'idle' | 'waiting' | 'success' | 'failed' | 'expired'>('idle')
+  const [file, setFile] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const connected = source.health.some(item => item.name === 'dingtalk' && item.state === 'ready')
+  const [manual, setManual] = useState(false)
+  const [clientId, setClientId] = useState('')
+  const [clientSecret, setClientSecret] = useState('')
+  const [binding, setBinding] = useState<{ code: string; expiresAt: string }>()
+  const [bindState, setBindState] = useState<'idle' | 'waiting' | 'success' | 'expired'>('idle')
+  const [boundName, setBoundName] = useState('')
+  const [groupBinding, setGroupBinding] = useState<{ code: string; target: 'receive' | 'observe' }>()
+  const [groupBindState, setGroupBindState] = useState<'idle' | 'waiting' | 'success' | 'expired'>('idle')
+  const [boundGroup, setBoundGroup] = useState('')
+  const [dwsLogin, setDwsLogin] = useState<{ loginId: string; url?: string; code?: string }>()
+  const [dwsLoginState, setDwsLoginState] = useState<'idle' | 'waiting' | 'success' | 'failed'>('idle')
+  const [dwsQr, setDwsQr] = useState<string | null>(null)
+  const [dwsError, setDwsError] = useState('')
+  const save = async () => {
+    setBusy(true); setError('')
+    try {
+      const next = await call('POST sources/:id/dingtalk/credentials', { id: source.id, body: { clientId, clientSecret } })
+      setFile(next.credentialsFile); setStatus('success'); setClientSecret(''); await reload()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause)); setStatus('failed')
+    } finally { setBusy(false) }
+  }
+  const startDwsLogin = async () => {
+    setBusy(true); setDwsError(''); setDwsQr(null)
+    try {
+      const next = await call('POST sources/:id/dingtalk/observer/login', { id: source.id })
+      setDwsLogin(next); setDwsLoginState('waiting')
+    } catch (cause) {
+      setDwsError(cause instanceof Error ? cause.message : String(cause)); setDwsLoginState('failed')
+    } finally { setBusy(false) }
+  }
+  const startGroupBinding = async (target: 'receive' | 'observe') => {
+    setBusy(true); setError('')
+    try {
+      const next = await call('POST sources/:id/dingtalk/group-binding', { id: source.id, body: { target } })
+      setGroupBinding(next); setGroupBindState('waiting'); setBoundGroup('')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause)); setGroupBindState('expired')
+    } finally { setBusy(false) }
+  }
+  const startBinding = async () => {
+    setBusy(true); setError('')
+    try {
+      const next = await call('POST sources/:id/dingtalk/binding', { id: source.id })
+      setBinding(next); setBindState('waiting'); setBoundName('')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause)); setBindState('expired')
+    } finally { setBusy(false) }
+  }
+  const start = async () => {
+    setBusy(true); setError(''); setFile(''); setStatus('idle')
+    try {
+      const next = await call('POST sources/:id/dingtalk/registration', { id: source.id })
+      setRegistration(next); setStatus('waiting')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause)); setStatus('failed')
+    } finally { setBusy(false) }
+  }
+  useEffect(() => {
+    const id = registration?.registrationId
+    if (!id || status !== 'waiting') return
+    let active = true
+    const timer = setInterval(async () => {
+      try {
+        const next = await call('GET sources/:id/dingtalk/registration/:registration', { id: source.id, registration: id })
+        if (!active) return
+        setStatus(next.status)
+        if (next.error) setError(next.error)
+        if (next.credentialsFile) setFile(next.credentialsFile)
+        if (next.status === 'success') await reload()
+      } catch (cause) { if (active) setError(cause instanceof Error ? cause.message : String(cause)) }
+    }, 2000)
+    return () => { active = false; clearInterval(timer) }
+  }, [registration?.registrationId, status, source.id, call, reload])
+  useEffect(() => {
+    if (dwsLoginState !== 'waiting' || !dwsLogin) return
+    let active = true
+    const timer = setInterval(async () => {
+      try {
+        const next = await call('GET sources/:id/dingtalk/observer/login/:login', { id: source.id, login: dwsLogin.loginId })
+        if (!active) return
+        setDwsLoginState(next.status)
+        if (next.qr) setDwsQr(next.qr)
+        if (next.url || next.code) setDwsLogin(current => current ? { ...current, ...next.url ? { url: next.url } : {}, ...next.code ? { code: next.code } : {} } : current)
+        if (next.error) setDwsError(next.error)
+        if (next.status === 'success') await reload()
+      } catch (cause) { if (active) setDwsError(cause instanceof Error ? cause.message : String(cause)) }
+    }, 2000)
+    return () => { active = false; clearInterval(timer) }
+  }, [dwsLoginState, dwsLogin?.loginId, source.id, call, reload])
+  useEffect(() => {
+    if (groupBindState !== 'waiting') return
+    let active = true
+    const timer = setInterval(async () => {
+      try {
+        const next = await call('GET sources/:id/dingtalk/group-binding', { id: source.id })
+        if (!active) return
+        setGroupBindState(next.status)
+        if (next.group) setBoundGroup(next.group.name ?? next.group.conversationId)
+        if (next.status === 'success') await reload()
+      } catch (cause) { if (active) setError(cause instanceof Error ? cause.message : String(cause)) }
+    }, 2000)
+    return () => { active = false; clearInterval(timer) }
+  }, [groupBindState, source.id, call, reload])
+  useEffect(() => {
+    if (bindState !== 'waiting' || !binding) return
+    let active = true
+    const timer = setInterval(async () => {
+      try {
+        const next = await call('GET sources/:id/dingtalk/binding', { id: source.id })
+        if (!active) return
+        setBindState(next.status)
+        if (next.actor) setBoundName(next.actor.name ?? next.actor.id)
+        if (next.status === 'success') await reload()
+      } catch (cause) { if (active) setError(cause instanceof Error ? cause.message : String(cause)) }
+    }, 2000)
+    return () => { active = false; clearInterval(timer) }
+  }, [bindState, binding?.code, source.id, call, reload])
+  return <div className="dt-dingtalk-setup">
+    <div className="dt-row-main">
+      <div className="dt-row-title">
+        <span className="dt-card-title">{t('dingtalkSetupTitle')}</span>
+        {connected && status !== 'waiting' && <Tag tone="success">{t('dingtalkSetupConnected')}</Tag>}
+      </div>
+      <div className="dt-row-buttons">
+        <Button disabled={busy} onClick={() => setManual(!manual)}>{t('dingtalkManual')}</Button>
+        <Button icon={<Icon name="plus" />} disabled={busy} onClick={() => void start()}>
+          {status === 'idle' && !registration ? t('dingtalkSetupScan') : t('dingtalkSetupAgain')}
+        </Button>
+        <Button disabled={busy} onClick={() => void startBinding()}>{t('dingtalkBind')}</Button>
+        <Button disabled={busy} onClick={() => void startGroupBinding('receive')}>{t('dingtalkBindReceive')}</Button>
+        <Button disabled={busy} onClick={() => void startGroupBinding('observe')}>{t('dingtalkBindObserve')}</Button>
+        <Button disabled={busy} onClick={() => void startDwsLogin()}>{t('dingtalkLogin')}</Button>
+      </div>
+    </div>
+    {source.health.filter(item => item.name === 'account').map(item => <p key={item.name}
+      className={item.state === 'error' ? 'dt-error dt-clamp' : 'dt-hint dt-clamp'}>{healthText(t, item)}</p>)}
+    {manual && <div className="dt-dingtalk-manual">
+      <p className="dt-hint">{t('dingtalkManualHint')}</p>
+      <Input value={clientId} onChange={event => setClientId(event.target.value)} placeholder={t('dingtalkClientId')} />
+      <Input type="password" value={clientSecret} onChange={event => setClientSecret(event.target.value)} placeholder={t('dingtalkClientSecret')} />
+      <Button disabled={busy || !clientId.trim() || !clientSecret.trim()} onClick={() => void save()}>{t('dingtalkSave')}</Button>
+    </div>}
+    {bindState !== 'idle' && <div className="dt-dingtalk-bind">
+      {bindState === 'waiting' && binding && <>
+        <p className="dt-hint">{t('dingtalkBindHint')}</p>
+        <p className="dt-dingtalk-code">{t('dingtalkBindCode', { code: binding.code })}</p>
+      </>}
+      {bindState === 'success' && <p className="dt-hint">{t('dingtalkBindSuccess', { name: boundName })}</p>}
+      {bindState === 'expired' && <p className="dt-error">{t('dingtalkBindExpired')}</p>}
+    </div>}
+    {groupBindState !== 'idle' && <div className="dt-dingtalk-bind">
+      {groupBindState === 'waiting' && groupBinding && <>
+        <p className="dt-hint">{t('dingtalkGroupBindHint')}</p>
+        <p className="dt-dingtalk-code">{t('dingtalkGroupBindCode', { code: groupBinding.code })}</p>
+      </>}
+      {groupBindState === 'success' && <p className="dt-hint">{t('dingtalkGroupBindSuccess', { name: boundGroup })}</p>}
+      {groupBindState === 'expired' && <p className="dt-error">{t('dingtalkGroupBindExpired')}</p>}
+    </div>}
+    {dwsLoginState !== 'idle' && <div className="dt-dingtalk-bind">
+      {dwsLoginState === 'waiting' && <>
+        <p className="dt-hint">{t('dingtalkLoginHint')}</p>
+        {dwsQr && <pre className="dt-qr">{dwsQr}</pre>}
+        {dwsLogin?.url && <p className="dt-hint"><a href={dwsLogin.url} target="_blank" rel="noreferrer">{dwsLogin.url}</a></p>}
+        {dwsLogin?.code && <p className="dt-dingtalk-code">{t('dingtalkLoginCode', { code: dwsLogin.code })}</p>}
+      </>}
+      {dwsLoginState === 'success' && <p className="dt-hint">{t('dingtalkLoginSuccess')}</p>}
+      {dwsLoginState === 'failed' && <p className="dt-error">{t('dingtalkLoginFailed', { error: dwsError || 'failed' })}</p>}
+    </div>}
+
+    {registration && status === 'waiting' && <>
+      <p className="dt-hint">{t('dingtalkSetupWaiting')}</p>
+      {registration.qr && <pre className="dt-qr">{registration.qr}</pre>}
+      <p className="dt-hint"><a href={registration.verificationUriComplete} target="_blank" rel="noreferrer">{registration.verificationUriComplete}</a></p>
+      {registration.userCode && <p className="dt-hint">{t('dingtalkSetupCode', { code: registration.userCode })}</p>}
+      {error && <p className="dt-error">{t('dingtalkSetupNote', { error })}</p>}
+    </>}
+    {status === 'success' && <p className="dt-hint">{t('dingtalkSetupSuccess', { file })}</p>}
+    {(status === 'failed' || status === 'expired') && <p className="dt-error">{t('dingtalkSetupFailed', { error: error || status })}</p>}
+  </div>
+}
 
 function SourceCard({ source }: { source: SourceView }) {
   const { t, call } = usePanel()
@@ -53,6 +245,7 @@ function SourceCard({ source }: { source: SourceView }) {
         <div className="dt-disclosure-body">{advanced.map(field)}</div>
       </DisclosureRow>}
     </Fields>
+    {source.installed && source.id === 'dingtalk' && <DingtalkSetup source={source} />}
     <SaveBar {...draft} status={restarts && running > 0 ? t('restartInterrupts', { count: running }) : undefined}
       onDiscard={draft.discard} />
   </form>
@@ -101,7 +294,7 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
   const { received, filtered, lastAt } = source.stats
   // Omit healthy parts and suppress per-part notes when a setup problem already explains why the Source is stopped.
   const notes = source.enabled && !problem && !setup?.problem ? source.health.filter(item => item.state === 'error'
-    || item.state === 'paused') : []
+    || item.state === 'paused' || (source.id === 'dingtalk' && item.name === 'account')) : []
   return <li className="dt-row">
     <Dot state={dot} label={state} />
     <div className="dt-row-main">

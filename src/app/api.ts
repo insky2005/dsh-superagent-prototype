@@ -24,6 +24,15 @@ export interface Api {
   'GET sources': { response: SourceStatusView[] }
   'GET settings': { response: SettingsView }
   'POST sources/:id/labels': { response: { added: string[] } }
+  'POST sources/:id/dingtalk/registration': { response: { registrationId: string; verificationUriComplete: string; userCode?: string; qr: string | null; expiresAt: string } }
+  'GET sources/:id/dingtalk/registration/:registration': { response: { status: 'waiting' | 'success' | 'failed' | 'expired'; error?: string; credentialsFile?: string } }
+  'POST sources/:id/dingtalk/credentials': { body: { clientId: string; clientSecret: string }; response: { credentialsFile: string } }
+  'POST sources/:id/dingtalk/binding': { response: { code: string; expiresAt: string } }
+  'GET sources/:id/dingtalk/binding': { response: { status: 'waiting' | 'success' | 'expired'; actor?: { id: string; name?: string } } }
+  'POST sources/:id/dingtalk/group-binding': { body: { target: 'receive' | 'observe' }; response: { code: string; expiresAt: string; target: 'receive' | 'observe' } }
+  'GET sources/:id/dingtalk/group-binding': { response: { status: 'waiting' | 'success' | 'expired'; target?: 'receive' | 'observe'; group?: { conversationId: string; name?: string } } }
+  'POST sources/:id/dingtalk/observer/login': { response: { loginId: string; url?: string; code?: string } }
+  'GET sources/:id/dingtalk/observer/login/:login': { response: { status: 'waiting' | 'success' | 'failed'; url?: string; code?: string; qr?: string | null; error?: string } }
   'GET threads': { query?: Paged & { filter?: ThreadFilter }; response: ThreadListView }
   'GET threads/:key': { query?: { limit?: number; before?: string; around?: string }; response: ThreadDetailView }
   'POST threads/:key/unsubscribe': { response: { removed: boolean; thread: string; context_delivery: Delivery } }

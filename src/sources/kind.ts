@@ -61,12 +61,21 @@ export interface ContextMessage {
 }
 export type ContextPartName = 'thread' | 'root' | 'parent'
 export interface ContextPart { messages: ContextMessage[]; next?: string | undefined; body: Record<string, unknown>; status?: string }
+/** Stored Triggers of a Thread, for a Source whose remote service keeps no readable history. */
+export interface ThreadHistory {
+  /** A page ending before a place, or through it; oldest first. */
+  read(thread: string, limit: number, before?: { at: string; id: string }, through?: boolean): Trigger[]
+  /** The Thread's first Trigger, which titles it. */
+  first(thread: string): Trigger | undefined
+}
 /** Bounded thread context reader used by assessments to inspect messages and images around a trigger. */
 export interface ThreadContext<C> {
   /** The ID of the Trigger's own message among the messages of its Thread. */
   messageId(trigger: Trigger): string
   /** Reads a page of thread messages (`thread`, first page when `cursor` is omitted), the topic root (`root`), or the replied-to message (`parent`). */
   read(commands: Commands, trigger: Trigger, part: ContextPartName, cursor: string | undefined, config: C): Promise<ContextPart>
+  /** Reads the stored Triggers instead, for a kind whose remote service has no readable history; the registry prefers it. */
+  local?(trigger: Trigger, part: ContextPartName, cursor: string | undefined, config: C, history: ThreadHistory): Promise<ContextPart>
   /** Extracts image keys from message text that `image` can read; omitted for kinds without image support. */
   images?(text: string): string[]
   /** Reads one image of a message in the Trigger's Thread as an attachment for `agent`. */

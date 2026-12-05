@@ -8,6 +8,7 @@
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "bin": { "dsh-superagent-dingtalk": "./lib/dingtalk-setup.js" },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -17,6 +18,8 @@
     "./github-watch": "./lib/github-watch.js",
     "./feishu-watch": "./lib/feishu-watch.js",
     "./cnb-watch": "./lib/cnb-watch.js",
+    "./dingtalk-watch": "./lib/dingtalk-watch.js",
+    "./dingtalk-setup": "./lib/dingtalk-setup.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
@@ -59,6 +62,7 @@
   "packageManager": "pnpm@11.7.0",
   "dependencies": {
     "proper-lockfile": "4.1.2",
+    "qrcode-terminal": "0.12.0",
     "zod": "4.4.3"
   },
   "peerDependencies": {

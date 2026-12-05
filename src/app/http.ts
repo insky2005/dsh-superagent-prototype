@@ -9,6 +9,7 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
+import { KV } from '../kv.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
@@ -22,6 +23,10 @@ import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import { policyHistory } from './settings-history.ts'
+import { pollDingtalkRegistration, saveDingtalkCredentials, startDingtalkRegistration } from './dingtalk-registration.ts'
+import { dingtalkBindingStatus, groupBindingStatus, startDingtalkBinding, startGroupBinding } from './dingtalk-binding.ts'
+import { dingtalkLoginStatus, startDingtalkLogin, takeLoginKick } from './dingtalk-login.ts'
+import { observerConfigDir } from '../sources/dingtalk-observer.ts'
 import { overview } from './views/overview.ts'
 import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
@@ -148,6 +153,12 @@ const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
 
+function dingtalkCredentials(runtime: HttpHost, id: string): string {
+  if (id !== 'dingtalk') throw new RouteError(404, 'Not a DingTalk Source')
+  const instance = runtime.sources.instance<{ credentials?: string }>('dingtalk')
+  if (!instance) throw new RouteError(404, 'The DingTalk Source is not installed')
+  return String(instance.config.credentials ?? '')
+}
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
@@ -160,6 +171,37 @@ function routes(runtime: HttpHost): Routes {
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
     'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
     'POST sources/:id/labels': ({ params }) => runtime.settings.refreshLabels(params.id),
+    'POST sources/:id/dingtalk/registration': ({ params }) => {
+      dingtalkCredentials(runtime, params.id)
+      return startDingtalkRegistration(params.id)
+    },
+    'GET sources/:id/dingtalk/registration/:registration': ({ params }) =>
+      pollDingtalkRegistration(params.id, params.registration, dingtalkCredentials(runtime, params.id)),
+    'POST sources/:id/dingtalk/binding': ({ params }) => { dingtalkCredentials(runtime, params.id); return startDingtalkBinding(runtime.store) },
+    'GET sources/:id/dingtalk/binding': ({ params }) => { dingtalkCredentials(runtime, params.id); return dingtalkBindingStatus(runtime.store) },
+    'POST sources/:id/dingtalk/group-binding': async ({ params, body }) => { dingtalkCredentials(runtime, params.id);
+      const request = z.object({ target: z.enum(['receive', 'observe']) }).parse(await body())
+      return startGroupBinding(runtime.store, request.target) },
+    'GET sources/:id/dingtalk/group-binding': ({ params }) => { dingtalkCredentials(runtime, params.id); return groupBindingStatus(runtime.store) },
+    'POST sources/:id/dingtalk/observer/login': ({ params }) => {
+      dingtalkCredentials(runtime, params.id)
+      const instance = runtime.sources.instance<{ observerCli?: string; observerProfile?: string; observerConfigDir?: string }>('dingtalk')
+      if (!instance) throw new RouteError(404, 'The DingTalk Source is not installed')
+      const config = instance.config
+      return startDingtalkLogin({ program: config.observerCli || 'dws',
+        configDir: observerConfigDir(config, runtime.machine.stateDir), ...config.observerProfile ? { profile: config.observerProfile } : {} })
+    },
+    'GET sources/:id/dingtalk/observer/login/:login': async ({ params }) => {
+      dingtalkCredentials(runtime, params.id)
+      const status = await dingtalkLoginStatus(params.login)
+      // A successful login should make the already-running observer retry at once, not after its backoff.
+      if (status.status === 'success' && takeLoginKick(params.login)) runtime.store.set(KV.dingtalk.observerKick, Date.now())
+      return status
+    },
+    'POST sources/:id/dingtalk/credentials': async ({ params, body }) => {
+      const request = z.object({ clientId: z.string().trim().min(1).max(200), clientSecret: z.string().trim().min(1).max(400) }).parse(await body())
+      return saveDingtalkCredentials(dingtalkCredentials(runtime, params.id), request.clientId, request.clientSecret)
+    },
     'GET threads': ({ query }) => {
       const { filter, offset, limit } = ThreadsQuery.parse(query)
       return threadList(views(runtime), filter, offset, limit)

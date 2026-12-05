@@ -331,6 +331,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
+| `src/app/dingtalk-registration.ts` | In-flight DingTalk scan registrations started from the panel, and the credentials file written on success |
+| `src/app/dingtalk-binding.ts` | One-time binding codes shown in the panel and the sender status read back from the Source |
+| `src/app/dingtalk-login.ts` | The panel's `dws auth login --device` flow: output parsing, status, and the QR for the device URL |
+| `src/sources/dingtalk-account.ts` | The dws profile reader and the card's app-enterprise vs dws-enterprise health |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
@@ -378,6 +382,17 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/cnb-channel.ts` | The CNB Channel: Issue and merge-request comments, `sent` or `gone`, and the marker that keeps a retry from posting twice |
 | `src/sources/cnb-pull.ts` | The merge requests a ticket's `agent/<ticket>` branch opened, their review comments as Triggers, and the pull Thread and page |
 | `src/sources/cnb-ci.ts` | CNB commit statuses of a branch head: which checks failed or still run, the one-line summary a Trigger carries, and the Thread fact the panel shows |
+| `src/sources/dingtalk.ts` | The DingTalk kind and plugin entry, exported as `./dingtalk-watch`: robot messages through Stream, optional group observation, its own policy part and execution variable |
+| `src/sources/dingtalk-trigger.ts` | DingTalk robot callbacks and observed group messages as Triggers, Thread ids, reply addresses and the content fingerprint both ingests share |
+| `src/sources/dingtalk-api.ts` | The app credentials file, the cached access token, OpenAPI calls and `sessionWebhook` sends |
+| `src/sources/dingtalk-stream.ts` | The Stream connection: registration, WebSocket frames, acknowledgements, heartbeat and reconnect backoff |
+| `src/sources/dingtalk-observer.ts` | `dws event consume` processes for unmentioned group messages, their restart backoff, and the shared deduplication |
+| `src/sources/dingtalk-channel.ts` | The DingTalk Channel: `sessionWebhook` replies with the robot send as fallback, `sent` or `gone` |
+| `src/sources/dingtalk-register.ts` | DingTalk's device-code app registration: begin a scan, poll until the app exists, and render its URL as a terminal QR |
+| `src/sources/dingtalk-bind.ts` | The one-time code a private message can carry, and the code parser the Source uses |
+| `src/sources/dingtalk-topic.ts` | Numbered group topics (`#1`): parsing, titles, the topic Thread id, `/topic` replies, and moving a Trigger off the group Thread |
+| `src/dingtalk-setup.ts` | The `dsh-superagent-dingtalk` setup command, exported as `./dingtalk-setup`: scan, then write the credentials file |
+| `src/qrcode-terminal.d.ts` | The minimal declaration for `qrcode-terminal`, which ships no types |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/client/index.tsx` | The client plugin entry: the sidebar entry, the main panel and the page in DeepSeek Harness's Plugin Manager |
@@ -403,7 +418,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
+`src/sources/github.ts`, `src/sources/feishu.ts`, `src/sources/cnb.ts` and `src/sources/dingtalk.ts` are also the entries of the Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch`, `./feishu-watch`, `./cnb-watch` and `./dingtalk-watch`. The bundle's `cordis.patch.yml` inserts them with Feishu and CNB disabled, and DingTalk enabled so its card can create the app by scanning a QR.
 
 ## Tests
 
@@ -418,6 +433,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/cnb.spec.ts` | The CNB mention rule, comment Triggers (including the agent's own marked replies), Thread and Channel identities, and the kind's configuration |
+| `tests/dingtalk.spec.ts` | DingTalk Triggers from robot callbacks and observed group messages, scope and admission rows, the Channel's webhook fallback, Stream frames and observer input |
+| `tests/dingtalk-setup.spec.ts` | The setup command's flags and the scan registration's polling, retry and failure statuses |
+| `tests/dingtalk-registration.spec.ts` | The panel's scan registration: start, credential write and idempotent end |
+| `tests/dingtalk-binding.spec.ts` | Binding codes, the waiting/success/expired statuses, and the code parser |
+| `tests/dingtalk-login.spec.ts` | The device-flow output parser and the shared dws config directory |
+| `tests/dingtalk-account.spec.ts` | The dws profile reader and the app/dws enterprise match and mismatch health |
+| `tests/dingtalk-topic.spec.ts` | `#N` parsing, titles, `/topic` recognition, topic Thread routing and the topic list reply |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
