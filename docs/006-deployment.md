@@ -70,7 +70,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 ### DingTalk bot (optional)
 
-1. The bundle inserts the DingTalk Source enabled. Restart after an upgrade, open **Settings › Sources → DingTalk**, and choose **Scan to create an app**. Scan with the DingTalk mobile app and confirm; the panel polls the registration, writes `$DSH_HOME/.dingtalk.json` (mode 600), and the Source connects within seconds. The same registration is available as `node .sa/src/dsh-superagent/lib/dingtalk-setup.js` (`npx dsh-superagent-dingtalk`).
+1. The bundle inserts the DingTalk Source enabled. Restart after an upgrade, open **Settings › Sources → DingTalk**, and choose **Scan to create an app**. Scan with the DingTalk mobile app and confirm; the panel polls the registration, writes `$DSH_HOME/.dingtalk.json` (mode 600), and the Source connects within seconds. The same registration is available as `node <bundle>/lib/dingtalk-setup.js`, where `<bundle>` is the installed package (or `src/dsh-superagent` in a development checkout); `npx dsh-superagent-dingtalk` runs the same entry.
 2. To use an app created by hand instead, choose Stream mode for its robot, grant it the permissions to receive and send messages, publish it, and save its AppKey and AppSecret:
 
    ```sh
