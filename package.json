@@ -29,6 +29,7 @@
     "locale/*.json",
     "README.md",
     "prompts",
+    "scripts",
     "skills"
   ],
   "dsh": {
